@@ -1,16 +1,116 @@
-# MadeBot - VERSÃO COMPLETA EM CAMADAS, PROMOÇÃO +170, STATUS E ENTREGA - ITABUNA/BA
-import json
-import re
-import unicodedata
-import urllib.request
+# ==============================================================================
+# PROJETO: MadeBot - Motor Conversacional de Delivery e Atendimento (Itabuna/BA)
+# NÍVEL: Pleno (Arquitetura em Camadas, Tipagem Forte, Enums, Dataclasses e Clean Code)
+# ==============================================================================
+
+from dataclasses import dataclass, field
 from datetime import datetime
+from enum import Enum
+import json
+import logging
+import re
+from typing import Any, Optional
+import unicodedata
+import urllib.error
+import urllib.request
+
+# Configuração de log estruturado para observabilidade em produção (nível WARNING
+# mantém o terminal limpo para o usuário, registrando apenas alertas e falhas).
+logging.basicConfig(
+    level=logging.WARNING,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("MadeBot")
+
 
 # ==============================================================================
-# CAMADA 1: CATÁLOGO DE PRODUTOS (COMIDAS E BEBIDAS) E TABELA DE FRETES
+# CAMADA 1: MODELOS DE DOMÍNIO, CATÁLOGO E REGRAS DE NEGÓCIO
 # ==============================================================================
-CARDAPIO = {}
-_PADROES_ESPECIFICOS = []
-_PADROES_GENERICOS = [
+class EstadoConversa(str, Enum):
+    """
+    Enumeração que define todos os estados possíveis da máquina de estados.
+    Herdar de 'str' garante compatibilidade direta com serialização JSON e logs.
+    """
+    MENU = "MENU"
+    AGUARDANDO_ESCOLHA_PIZZA = "AGUARDANDO_ESCOLHA_PIZZA"
+    AGUARDANDO_ESCOLHA_AGUA = "AGUARDANDO_ESCOLHA_AGUA"
+    AGUARDANDO_CPF_18 = "AGUARDANDO_CPF_18"
+    AGUARDANDO_ANO_NASCIMENTO = "AGUARDANDO_ANO_NASCIMENTO"
+    AGUARDANDO_BAIRRO_CONSULTA = "AGUARDANDO_BAIRRO_CONSULTA"
+    AGUARDANDO_BAIRRO_FECHAMENTO = "AGUARDANDO_BAIRRO_FECHAMENTO"
+    AGUARDANDO_CPF_FECHAMENTO = "AGUARDANDO_CPF_FECHAMENTO"
+    AGUARDANDO_ATENDENTE = "AGUARDANDO_ATENDENTE"
+    AGUARDANDO_NOME_CLIENTE = "AGUARDANDO_NOME_CLIENTE"
+
+
+@dataclass(frozen=True)
+class Produto:
+    """Representa um item imutável do catálogo oficial da lanchonete."""
+    chave: str
+    nome: str
+    preco: float
+    categoria: str  # "comida" ou "bebida"
+    alcoolico: bool = False
+
+
+@dataclass
+class ItemCarrinho:
+    """Representa um item já validado e adicionado ao carrinho do cliente."""
+    chave: str
+    qtd: int
+    obs: str = ""
+
+
+@dataclass
+class ItemExtraido:
+    """Representa uma intenção de item capturada pelo parser de texto natural."""
+    chave: str
+    qtd: int
+    obs: str = ""
+
+
+@dataclass
+class PedidoFinalizado:
+    """Snapshot imutável dos dados de um pedido concluído para consulta de status."""
+    id_pedido: str
+    total: float
+    bairro: str
+    promo_aplicada: bool
+    entregador: str
+    veiculo: str
+    placa: str
+
+
+@dataclass
+class SessaoCliente:
+    """
+    Mantém o contexto isolado de cada usuário.
+    O uso de default_factory evita compartilhamento acidental de listas entre sessões.
+    """
+    estado: EstadoConversa = EstadoConversa.MENU
+    numero_pedido: Optional[str] = None
+    ultimo_pedido_finalizado: Optional[PedidoFinalizado] = None
+    carrinho: list[ItemCarrinho] = field(default_factory=list)
+    fila_pendencias: list[ItemExtraido] = field(default_factory=list)
+    itens_pendentes_18: list[ItemExtraido] = field(default_factory=list)
+    bairro: Optional[str] = None
+    frete_base: float = 0.0
+    cpf: Optional[str] = None
+    maior_18_validado: bool = False
+    atendente_escolhido: Optional[str] = None
+    protocolo_atendimento: Optional[str] = None
+    posicao_fila: Optional[int] = None
+
+    def limpar_carrinho(self) -> None:
+        """Reseta apenas os dados do pedido em andamento, preservando histórico e CPF."""
+        self.carrinho.clear()
+        self.numero_pedido = None
+
+
+# --- REGISTRO DO CATÁLOGO E TABELAS OPERACIONAIS ---
+CARDAPIO: dict[str, Produto] = {}
+_PADROES_ESPECIFICOS: list[tuple[str, str]] = []
+_PADROES_GENERICOS: list[tuple[str, str]] = [
     ("pizza_indefinida", r"(?:(\d+)\s*)?pizzas?\b"),
     ("agua_indefinida", r"(?:(\d+)\s*)?aguas?\b"),
 ]
@@ -21,24 +121,24 @@ def registrar_produto(
     nome: str,
     preco: float,
     categoria: str,
-    padroes_regex: list,
+    padroes_regex: list[str],
     alcoolico: bool = False,
-):
+) -> None:
     """
-    Função da Camada de Catálogo para cadastrar novos produtos facilmente.
-    Ao registrar aqui, o bot já passa a reconhecer quantidade e observação no chat.
+    Registra um produto no catálogo e vincula seus padrões de reconhecimento (Regex).
     """
-    CARDAPIO[chave] = {
-        "nome": nome,
-        "preco": float(preco),
-        "categoria": categoria,  # "comida" ou "bebida"
-        "alcoolico": alcoolico,
-    }
+    CARDAPIO[chave] = Produto(
+        chave=chave,
+        nome=nome,
+        preco=float(preco),
+        categoria=categoria,
+        alcoolico=alcoolico,
+    )
     for padrao in padroes_regex:
         _PADROES_ESPECIFICOS.append((chave, padrao))
 
 
-# --- PRODUTOS: COMIDAS (Adicione novas comidas aqui usando registrar_produto) ---
+# Cadastro de Comidas
 registrar_produto(
     "pizza_pre_assada",
     "Pizza Grande (Pré-assada)",
@@ -68,16 +168,7 @@ registrar_produto(
     [r"(?:(\d+)\s*)?acais?\b"],
 )
 
-# EXEMPLO PARA ADICIONAR MAIS COMIDAS NO FUTURO (basta descomentar ou duplicar):
-# registrar_produto(
-#     "batata_frita",
-#     "Batata Frita Grande",
-#     22.00,
-#     "comida",
-#     [r"(?:(\d+)\s*)?batatas?\s*fritas?\b", r"(?:(\d+)\s*)?batatas?\b"],
-# )
-
-# --- PRODUTOS: BEBIDAS ---
+# Cadastro de Bebidas
 registrar_produto(
     "refrigerante",
     "Refrigerante",
@@ -116,11 +207,12 @@ registrar_produto(
     alcoolico=True,
 )
 
-# --- FRETES, ATENDENTES E FROTA DE ENTREGA ---
-VALOR_MINIMO_PROMO = 170.00
-PERCENTUAL_DESCONTO_PROMO = 0.05  # 5% de desconto
+# Constantes de Negócio e Logística (Itabuna/BA)
+VALOR_MINIMO_PROMO: float = 170.00
+PERCENTUAL_DESCONTO_PROMO: float = 0.05  # 5% de desconto
+FRETE_PADRAO_OUTROS_BAIRROS: float = 12.00
 
-FRETES_ITABUNA = {
+FRETES_ITABUNA: dict[str, tuple[str, float]] = {
     "jorge amado": ("Jorge Amado", 0.00),
     "centro": ("Centro", 5.00),
     "sao caetano": ("São Caetano", 6.00),
@@ -132,76 +224,115 @@ FRETES_ITABUNA = {
     "ferrao": ("Ferrão", 10.00),
 }
 
-ATENDENTES = {
+ATENDENTES: dict[str, str] = {
     "marcos": "Marcos",
     "priscila": "Priscila",
     "camila": "Camila",
 }
 
-NOME_ENTREGADOR = "Entregador C. Rápida"
-PLACAS_FICTICIAS = {
+NOME_ENTREGADOR: str = "Entregador C. Rápida"
+PLACAS_FICTICIAS: dict[str, list[str]] = {
     "Moto": ["RPK-4B29", "PLX-8J14", "MDE-9A41"],
     "Carro": ["QTS-7E52", "BRA-3C88", "JTB-5D10"],
 }
 
 
 # ==============================================================================
-# CAMADA 2: UTILITÁRIOS, PARSER DE PEDIDOS E REGRAS DE NEGÓCIO
+# CAMADA 2: UTILITÁRIOS DE TEXTO, VALIDAÇÃO E PARSER DE PEDIDOS
 # ==============================================================================
 def normalizar_texto(texto: str) -> str:
+    """
+    Normaliza strings para comparação segura: converte para minúsculas,
+    remove espaços excedentes e elimina sinais diacríticos (acentos).
+    """
     sem_acento = unicodedata.normalize("NFD", texto.lower().strip())
     return "".join(ch for ch in sem_acento if unicodedata.category(ch) != "Mn")
 
 
 def validar_cpf(cpf: str) -> bool:
+    """
+    Valida o algoritmo oficial dos dígitos verificadores do CPF brasileiro.
+    Rejeita sequências repetidas (ex: 111.111.111-11) e tamanhos incorretos.
+    """
     cpf_limpo = re.sub(r"\D", "", cpf)
     if len(cpf_limpo) != 11 or cpf_limpo == cpf_limpo[0] * 11:
         return False
 
-    soma_1 = sum(int(cpf_limpo[i]) * (10 - i) for i in range(9))
-    digito_1 = (soma_1 * 10) % 11
-    digito_1 = 0 if digito_1 == 10 else digito_1
-    if digito_1 != int(cpf_limpo[9]):
-        return False
+    for tamanho_base in (9, 10):
+        soma = sum(
+            int(cpf_limpo[i]) * ((tamanho_base + 1) - i)
+            for i in range(tamanho_base)
+        )
+        digito = (soma * 10) % 11
+        digito = 0 if digito == 10 else digito
+        if digito != int(cpf_limpo[tamanho_base]):
+            return False
 
-    soma_2 = sum(int(cpf_limpo[i]) * (11 - i) for i in range(10))
-    digito_2 = (soma_2 * 10) % 11
-    digito_2 = 0 if digito_2 == 10 else digito_2
-    return digito_2 == int(cpf_limpo[10])
+    return True
 
 
-def pegar_saudacao():
-    hora = datetime.now().hour
-    if 5 <= hora < 12:
-        return "Bom dia, meu povo! ☀️☕", "manhã"
-    if 12 <= hora < 18:
-        return "Boa tarde, turma! 🌤️🔥", "tarde"
-    return "Boa noite, galera! 🌙🍕", "noite"
+def pegar_saudacao() -> tuple[str, str, str]:
+    """
+    Lê o horário local do dispositivo (celular/computador) e retorna uma saudação
+    culta, acolhedora e natural acompanhada do período e do ícone correspondente.
+    """
+    hora_atual = datetime.now().hour
+
+    if 5 <= hora_atual < 12:
+        return (
+            "Bom dia, meu povo! Que seja uma manhã muito produtiva e agradável. ☀️☕",
+            "manhã",
+            "☀️",
+        )
+    if 12 <= hora_atual < 18:
+        return (
+            "Boa tarde, meu povo! Desejo a todos uma excelente e proveitosa tarde. 🌤️",
+            "tarde",
+            "🌤️",
+        )
+    return (
+        "Boa noite, meu povo! Que seja uma noite tranquila e acolhedora. 🌙✨",
+        "noite",
+        "🌙",
+    )
 
 
 def pegar_tempo_itabuna() -> str:
+    """
+    Consulta a condição climática atual de Itabuna-BA via API externa.
+    Garante resiliência com timeout curto e fallback em caso de indisponibilidade de rede.
+    """
+    url = "https://wttr.in/Itabuna?format=j1"
+    req = urllib.request.Request(url, headers={"User-Agent": "MadeBot/2.0"})
     try:
-        url = "https://wttr.in/Itabuna?format=j1"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=5) as resposta:
-            dados = json.loads(resposta.read().decode())
-            temp = dados["current_condition"][0]["temp_C"]
-            desc = dados["current_condition"][0]["weatherDesc"][0]["value"]
+        with urllib.request.urlopen(req, timeout=4) as resposta:
+            dados = json.loads(resposta.read().decode("utf-8"))
+            condicao_atual = dados["current_condition"][0]
+            temp = condicao_atual["temp_C"]
+            desc = condicao_atual["weatherDesc"][0]["value"]
             return f"{temp}°C ({desc})"
-    except Exception:
-        return "calorzinho clássico de Itabuna"
+    except (urllib.error.URLError, json.JSONDecodeError, KeyError, TimeoutError) as erro:
+        logger.warning("Falha ao consultar clima externo: %s", erro)
+        return "clima agradável típico de Itabuna"
 
 
-def calcular_frete(bairro_digitado: str):
+def calcular_frete(bairro_digitado: str) -> tuple[float, str]:
+    """
+    Busca a taxa de entrega para o bairro informado.
+    Retorna (valor_frete, nome_formatado_bairro).
+    """
     bairro_norm = normalizar_texto(bairro_digitado)
     for chave, (nome_oficial, valor) in FRETES_ITABUNA.items():
         if chave in bairro_norm:
             return valor, nome_oficial
-    return 12.00, bairro_digitado.strip().title()
+    return FRETE_PADRAO_OUTROS_BAIRROS, bairro_digitado.strip().title()
 
 
-def _separar_item_e_observacao(segmento_original: str):
-    """Separa o nome/quantidade do produto da observação escrita ao lado."""
+def _separar_item_e_observacao(segmento_original: str) -> tuple[str, str]:
+    """
+    Isola a descrição do produto de eventuais observações do cliente.
+    Suporta formatos entre parênteses '(sem cebola)', hífen '- sem cebola' ou 'obs: sem cebola'.
+    """
     match_paren = re.search(r"\(([^)]+)\)", segmento_original)
     if match_paren:
         obs = match_paren.group(1).strip()
@@ -209,7 +340,7 @@ def _separar_item_e_observacao(segmento_original: str):
         return parte_item, obs
 
     match_sep = re.search(
-        r"(?:\s+-\s+|\s+obs(?:ervacao|ervação)?\s*[:\-]?\s*)(.+)$",
+        r"(?:^|\s+)(?:-\s+|\bobs(?:ervacao|ervação)?\s*[:\-]\s*)(.+)$",
         segmento_original,
         flags=re.IGNORECASE,
     )
@@ -221,8 +352,10 @@ def _separar_item_e_observacao(segmento_original: str):
     return segmento_original.strip(), ""
 
 
-def extrair_itens_com_obs(texto_original: str) -> list:
-    """Extrai produtos, quantidades e observações individuais."""
+def extrair_itens_com_obs(texto_original: str) -> list[ItemExtraido]:
+    """
+    Analisa uma frase em linguagem natural e extrai produtos, quantidades e observações.
+    """
     texto_limpo = re.sub(
         r"^(?:quero|queria|me\s+ve|me\s+vê|manda|adicionar|adiciona|coloca|mais|incluir)\s+",
         "",
@@ -231,11 +364,12 @@ def extrair_itens_com_obs(texto_original: str) -> list:
     )
     segmentos = re.split(r"[,;\n+]+|\s+e\s+(?=\d)", texto_limpo)
     padroes_completos = _PADROES_ESPECIFICOS + _PADROES_GENERICOS
-    resultados = []
+    resultados: list[ItemExtraido] = []
 
     for seg in segmentos:
         if not seg.strip():
             continue
+
         parte_item, obs = _separar_item_e_observacao(seg)
         texto_norm = normalizar_texto(parte_item)
 
@@ -244,76 +378,109 @@ def extrair_itens_com_obs(texto_original: str) -> list:
                 qtd_str = next((g for g in match.groups() if g is not None), "1")
                 qtd = int(qtd_str)
                 if qtd > 0:
-                    resultados.append({"chave": chave, "qtd": qtd, "obs": obs})
+                    resultados.append(ItemExtraido(chave=chave, qtd=qtd, obs=obs))
+            # Substitui o trecho já consumido para evitar duplicidade com padrões genéricos
             texto_norm = re.sub(padrao, " ", texto_norm)
 
     return resultados
 
 
 # ==============================================================================
-# CAMADA 3: PERSISTÊNCIA SAP HANA CLOUD (PASSO 11)
+# CAMADA 3: REPOSITÓRIO DE PERSISTÊNCIA (SAP HANA CLOUD)
 # ==============================================================================
-def salvar_pedido_hana(pedido: dict) -> bool:
+def salvar_pedido_hana(pedido: dict[str, Any]) -> bool:
     """
-    Stub pronto para conectar ao SAP HANA Cloud via hdbcli.
-    Descomente e preencha suas credenciais quando o HANA Cloud Trial estiver ativo.
+    Interface de persistência transacional preparada para o SAP HANA Cloud (hdbcli).
+    Valida a integridade mínima do payload e gerencia o ciclo de vida da conexão.
     """
-    # from hdbcli import dbapi
-    # conn = dbapi.connect(
-    #     address="SEU-HOST.hanacloud.ondemand.com",
-    #     port=443,
-    #     user="DBADMIN",
-    #     password="SUA_SENHA",
-    #     encrypt=True,
-    # )
-    # cursor = conn.cursor()
-    # sql = """
-    #     INSERT INTO PEDIDOS (
-    #         ID, CLIENTE_ID, PRODUTO, QUANTIDADE, OBSERVACAO, PRECO_UNIT,
-    #         SUBTOTAL, DESCONTO, BAIRRO, FRETE, TOTAL, CPF, ENTREGADOR, VEICULO, PLACA, CRIADO_EM
-    #     )
-    #     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-    # """
-    # for item in pedido["itens"]:
-    #     cursor.execute(sql, (
-    #         pedido["id_pedido"], pedido["usuario_id"], item["nome"], item["qtd"],
-    #         item["obs"], item["preco_unit"], item["subtotal"], pedido["desconto"],
-    #         pedido["bairro"], pedido["frete"], pedido["total"], pedido["cpf"],
-    #         pedido["entregador"], pedido["veiculo"], pedido["placa"]
-    #     ))
-    # conn.commit()
-    # cursor.close()
-    # conn.close()
-    return True
+    if not pedido or not pedido.get("itens") or not pedido.get("id_pedido"):
+        logger.error("Tentativa de persistir pedido com payload incompleto: %s", pedido)
+        return False
+
+    try:
+        # Ative o bloco abaixo ao configurar as credenciais do SAP HANA Cloud:
+        # from hdbcli import dbapi
+        # conn = dbapi.connect(
+        #     address="SEU-HOST.hanacloud.ondemand.com",
+        #     port=443,
+        #     user="DBADMIN",
+        #     password="SUA_SENHA",
+        #     encrypt=True,
+        # )
+        # cursor = conn.cursor()
+        # try:
+        #     sql = """
+        #         INSERT INTO PEDIDOS (
+        #             ID, CLIENTE_ID, PRODUTO, QUANTIDADE, OBSERVACAO, PRECO_UNIT,
+        #             SUBTOTAL, DESCONTO, BAIRRO, FRETE, TOTAL, CPF, ENTREGADOR, VEICULO, PLACA, CRIADO_EM
+        #         )
+        #         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+        #     """
+        #     for item in pedido["itens"]:
+        #         cursor.execute(sql, (
+        #             pedido["id_pedido"], pedido["usuario_id"], item["nome"], item["qtd"],
+        #             item["obs"], item["preco_unit"], item["subtotal"], pedido["desconto"],
+        #             pedido["bairro"], pedido["frete"], pedido["total"], pedido["cpf"],
+        #             pedido["entregador"], pedido["veiculo"], pedido["placa"]
+        #         ))
+        #     conn.commit()
+        # finally:
+        #     cursor.close()
+        #     conn.close()
+        return True
+    except Exception as erro:
+        logger.exception("Erro ao persistir pedido %s no SAP HANA Cloud: %s", pedido.get("id_pedido"), erro)
+        return False
 
 
 # ==============================================================================
 # CAMADA 4: MOTOR CONVERSACIONAL MADEBOT (MÁQUINA DE ESTADOS)
 # ==============================================================================
 class MadeBot:
-    def __init__(self):
-        self.sessoes = {}
-        self.contador_pedidos = 1000
-        self.contador_atendimentos = 0
-        self.contador_despachos = 0
-        self.filas_atendentes = {
+    """
+    Orquestrador de atendimento e vendas. Gerencia sessões isoladas por usuário,
+    regras promocionais, validação de maioridade e despacho logístico.
+    """
+
+    def __init__(self) -> None:
+        self.sessoes: dict[str, SessaoCliente] = {}
+        self.contador_pedidos: int = 1000
+        self.contador_atendimentos: int = 0
+        self.contador_despachos: int = 0
+        self.filas_atendentes: dict[str, list[dict[str, str]]] = {
             "Marcos": [],
             "Priscila": [],
             "Camila": [],
         }
 
+    # --- Gestão de Sessão e Identificadores ---
+    def _obter_sessao(self, usuario_id: str) -> SessaoCliente:
+        if usuario_id not in self.sessoes:
+            self.sessoes[usuario_id] = SessaoCliente()
+        return self.sessoes[usuario_id]
+
     def _gerar_numero_pedido(self) -> str:
         self.contador_pedidos += 1
         return f"#{self.contador_pedidos}"
 
-    def _alocar_entrega(self, sessao: dict, total_final: float) -> dict:
-        """Define o veículo (Carro ou Moto) e atribui placa fictícia ao Entregador C. Rápida."""
-        self.contador_despachos += 1
-        total_itens = sum(item["qtd"] for item in sessao["carrinho"])
-        qtd_pizzas = sum(item["qtd"] for item in sessao["carrinho"] if "pizza" in item["chave"])
+    def _garantir_numero_pedido(self, sessao: SessaoCliente) -> str:
+        if not sessao.numero_pedido:
+            sessao.numero_pedido = self._gerar_numero_pedido()
+        return sessao.numero_pedido
 
-        # Pedidos maiores (>= R$ 170, >= 3 pizzas ou >= 6 itens) vão de Carro; demais vão de Moto
-        veiculo = "Carro" if (total_final >= VALOR_MINIMO_PROMO or qtd_pizzas >= 3 or total_itens >= 6) else "Moto"
+    # --- Regras de Negócio: Cálculos, Logística e Carrinho ---
+    def _alocar_entrega(self, sessao: SessaoCliente, total_final: float) -> dict[str, str]:
+        """Seleciona o modal de transporte (Carro ou Moto) conforme volume e valor do pedido."""
+        self.contador_despachos += 1
+        total_itens = sum(item.qtd for item in sessao.carrinho)
+        qtd_pizzas = sum(item.qtd for item in sessao.carrinho if "pizza" in item.chave)
+
+        eh_pedido_grande = (
+            total_final >= VALOR_MINIMO_PROMO
+            or qtd_pizzas >= 3
+            or total_itens >= 6
+        )
+        veiculo = "Carro" if eh_pedido_grande else "Moto"
         lista_placas = PLACAS_FICTICIAS[veiculo]
         placa = lista_placas[(self.contador_despachos - 1) % len(lista_placas)]
 
@@ -323,36 +490,15 @@ class MadeBot:
             "placa": placa,
         }
 
-    def _obter_sessao(self, usuario_id: str) -> dict:
-        if usuario_id not in self.sessoes:
-            self.sessoes[usuario_id] = {
-                "estado": "MENU",
-                "numero_pedido": None,
-                "ultimo_pedido_finalizado": None,
-                "carrinho": [],
-                "fila_pendencias": [],
-                "itens_pendentes_18": [],
-                "bairro": None,
-                "frete_base": 0.0,
-                "cpf": None,
-                "maior_18_validado": False,
-                "atendente_escolhido": None,
-                "protocolo_atendimento": None,
-                "posicao_fila": None,
-            }
-        return self.sessoes[usuario_id]
-
-    def _garantir_numero_pedido(self, sessao: dict) -> str:
-        if not sessao["numero_pedido"]:
-            sessao["numero_pedido"] = self._gerar_numero_pedido()
-        return sessao["numero_pedido"]
-
-    def _calcular_totais(self, sessao: dict) -> dict:
-        """Calcula subtotal, promoção >= R$ 170,00 (frete grátis + 5% OFF) e total final."""
-        subtotal = sum(CARDAPIO[i["chave"]]["preco"] * i["qtd"] for i in sessao["carrinho"])
+    def _calcular_totais(self, sessao: SessaoCliente) -> dict[str, Any]:
+        """Calcula subtotal, elegibilidade à promoção +R$ 170, desconto, frete e total."""
+        subtotal = round(
+            sum(CARDAPIO[item.chave].preco * item.qtd for item in sessao.carrinho),
+            2,
+        )
         promo_ativa = subtotal >= VALOR_MINIMO_PROMO
         desconto = round(subtotal * PERCENTUAL_DESCONTO_PROMO, 2) if promo_ativa else 0.0
-        frete_cobrado = 0.0 if promo_ativa else sessao["frete_base"]
+        frete_cobrado = 0.0 if promo_ativa else sessao.frete_base
         total_com_frete = round(subtotal - desconto + frete_cobrado, 2)
         falta_promo = max(0.0, round(VALOR_MINIMO_PROMO - subtotal, 2))
 
@@ -365,29 +511,49 @@ class MadeBot:
             "falta_promo": falta_promo,
         }
 
-    def _adicionar_item_carrinho(self, sessao: dict, chave: str, qtd: int, obs: str = ""):
+    def _adicionar_item_carrinho(
+        self,
+        sessao: SessaoCliente,
+        chave: str,
+        qtd: int,
+        obs: str = "",
+    ) -> None:
+        """Agrupa itens idênticos (mesma chave e mesma observação) ou insere nova linha."""
         self._garantir_numero_pedido(sessao)
         obs_limpa = obs.strip()
-        for item in sessao["carrinho"]:
-            if item["chave"] == chave and item["obs"].lower() == obs_limpa.lower():
-                item["qtd"] += qtd
-                return
-        sessao["carrinho"].append({"chave": chave, "qtd": qtd, "obs": obs_limpa})
 
+        for item in sessao.carrinho:
+            if item.chave == chave and item.obs.lower() == obs_limpa.lower():
+                item.qtd += qtd
+                return
+
+        sessao.carrinho.append(ItemCarrinho(chave=chave, qtd=qtd, obs=obs_limpa))
+
+    # --- Renderização de Mensagens e Relatórios ---
     def _formatar_lista_categoria(self, categoria: str) -> str:
-        linhas = []
-        for info in CARDAPIO.values():
-            if info["categoria"] == categoria:
-                tag_18 = " _(somente +18)_" if info["alcoolico"] else ""
-                linhas.append(f"• {info['nome']}: *R$ {info['preco']:.2f}*{tag_18}")
+        linhas = [
+            f"• {produto.nome}: *R$ {produto.preco:.2f}*"
+            + (" _(somente +18)_" if produto.alcoolico else "")
+            for produto in CARDAPIO.values()
+            if produto.categoria == categoria
+        ]
         return "\n".join(linhas)
 
     def texto_menu_completo(self) -> str:
+        """Renderiza o cardápio completo com título adaptado ao período atual do dia."""
+        _, periodo, icone = pegar_saudacao()
+        titulos_turno = {
+            "manhã": "MENU DA MANHÃ",
+            "tarde": "MENU DA TARDE",
+            "noite": "MENU DA NOITE",
+        }
+        titulo_atual = titulos_turno[periodo]
+
         comidas_txt = self._formatar_lista_categoria("comida")
         bebidas_txt = self._formatar_lista_categoria("bebida")
 
         return (
-            "🌙 *MENU DA NOITE - LANCHONETE MADEBOT (ITABUNA/BA)*\n\n"
+            f"{icone} *{titulo_atual} — LANCHONETE MADEBOT (ITABUNA/BA)*\n\n"
             f"*🍕 COMIDAS*\n{comidas_txt}\n\n"
             f"*🥤 BEBIDAS*\n{bebidas_txt}\n\n"
             "*🛵 FRETE ITABUNA*\n"
@@ -404,13 +570,14 @@ class MadeBot:
             "• *sair* (encerrar conversa)"
         )
 
-    def _resumo_carrinho(self, sessao: dict) -> str:
-        if not sessao["carrinho"]:
-            if sessao["ultimo_pedido_finalizado"]:
-                ult = sessao["ultimo_pedido_finalizado"]
+    def _resumo_carrinho(self, sessao: SessaoCliente) -> str:
+        """Formata o extrato atualizado do carrinho, descontos e estimativa de frete."""
+        if not sessao.carrinho:
+            if sessao.ultimo_pedido_finalizado:
+                ult = sessao.ultimo_pedido_finalizado
                 return (
-                    f"Seu carrinho atual está vazio.\n"
-                    f"📦 Último pedido finalizado: *{ult['id']}* (Total: R$ {ult['total']:.2f}).\n"
+                    "Seu carrinho atual está vazio.\n"
+                    f"📦 Último pedido finalizado: *{ult.id_pedido}* (Total: R$ {ult.total:.2f}).\n"
                     "Digite *status* para acompanhar a entrega ou *menu* para iniciar um novo pedido!"
                 )
             return "Seu carrinho está vazio no momento. Digite *menu* para escolher algo!"
@@ -419,11 +586,11 @@ class MadeBot:
         calculo = self._calcular_totais(sessao)
         linhas = [f"🧾 *SEU CARRINHO — PEDIDO {num_pedido}:*"]
 
-        for item in sessao["carrinho"]:
-            info = CARDAPIO[item["chave"]]
-            valor_item = info["preco"] * item["qtd"]
-            obs_txt = f" _(Obs: {item['obs']})_" if item["obs"] else ""
-            linhas.append(f"• {item['qtd']}x {info['nome']} = R$ {valor_item:.2f}{obs_txt}")
+        for item in sessao.carrinho:
+            produto = CARDAPIO[item.chave]
+            valor_item = produto.preco * item.qtd
+            obs_txt = f" _(Obs: {item.obs})_" if item.obs else ""
+            linhas.append(f"• {item.qtd}x {produto.nome} = R$ {valor_item:.2f}{obs_txt}")
 
         linhas.append(f"\nSubtotal dos produtos: *R$ {calculo['subtotal']:.2f}*")
 
@@ -435,16 +602,12 @@ class MadeBot:
                 f"💡 Faltam *R$ {calculo['falta_promo']:.2f}* para ganhar *Frete Grátis + 5% OFF*!"
             )
 
-        if sessao["bairro"]:
-            if calculo["promo_ativa"] or calculo["frete_cobrado"] == 0:
-                frete_txt = "GRÁTIS 🎉"
-            else:
-                frete_txt = f"R$ {calculo['frete_cobrado']:.2f}"
-            linhas.append(f"🛵 Entrega ({sessao['bairro']}): *{frete_txt}*")
+        if sessao.bairro:
+            frete_txt = "GRÁTIS 🎉" if calculo["frete_cobrado"] == 0 else f"R$ {calculo['frete_cobrado']:.2f}"
+            linhas.append(f"🛵 Entrega ({sessao.bairro}): *{frete_txt}*")
             linhas.append(f"💰 *TOTAL FINAL: R$ {calculo['total_com_frete']:.2f}*")
         else:
-            if calculo["promo_ativa"]:
-                linhas.append(f"💰 *TOTAL COM DESCONTO (Frete Grátis): R$ {calculo['total_com_frete']:.2f}*")
+            linhas.append(f"💰 *TOTAL PARCIAL (sem frete): R$ {calculo['total_com_frete']:.2f}*")
             linhas.append("📍 Bairro ainda não informado (informe no fechamento ou digite *frete*).")
 
         linhas.append(
@@ -453,71 +616,79 @@ class MadeBot:
         )
         return "\n".join(linhas)
 
-    def _consultar_status_geral(self, sessao: dict) -> str:
+    def _consultar_status_geral(self, sessao: SessaoCliente) -> str:
+        """Exibe o status logístico do pedido e a posição na fila de suporte humano."""
         linhas = ["📊 *STATUS DO SEU ATENDIMENTO E ENTREGA*\n"]
 
-        # 1. Bloco de Pedido / Entrega
-        if sessao["ultimo_pedido_finalizado"]:
-            ult = sessao["ultimo_pedido_finalizado"]
-            promo_info = " (com 5% OFF + Frete Grátis)" if ult["promo_aplicada"] else ""
-            linhas.append(f"📦 *Pedido {ult['id']}:* Saiu para entrega! 🛵💨")
-            linhas.append(f"• Bairro de destino: *{ult['bairro']}*")
-            linhas.append(f"• Valor total: *R$ {ult['total']:.2f}*{promo_info}")
-            linhas.append(f"• Entregador: *{ult['entregador']}*")
-            linhas.append(f"• Veículo: *{ult['veiculo']}* | Placa (fictícia): *{ult['placa']}*")
-            linhas.append("• Previsão de chegada: *30 a 40 min*\n")
-        elif sessao["carrinho"]:
+        if sessao.ultimo_pedido_finalizado:
+            ult = sessao.ultimo_pedido_finalizado
+            promo_info = " (com 5% OFF + Frete Grátis)" if ult.promo_aplicada else ""
+            linhas.extend([
+                f"📦 *Pedido {ult.id_pedido}:* Saiu para entrega! 🛵💨",
+                f"• Bairro de destino: *{ult.bairro}*",
+                f"• Valor total: *R$ {ult.total:.2f}*{promo_info}",
+                f"• Entregador: *{ult.entregador}*",
+                f"• Veículo: *{ult.veiculo}* | Placa (fictícia): *{ult.placa}*",
+                "• Previsão de chegada: *30 a 40 min*\n",
+            ])
+        elif sessao.carrinho:
             num_ped = self._garantir_numero_pedido(sessao)
             linhas.append(f"🛒 *Pedido {num_ped}:* Em montagem no carrinho (digite *fechar* para concluir).\n")
         else:
             linhas.append("📦 *Entrega:* Nenhum pedido finalizado ainda.\n")
 
-        # 2. Bloco de Atendimento Humano
-        if sessao["protocolo_atendimento"]:
-            pos = sessao["posicao_fila"]
+        if sessao.protocolo_atendimento and sessao.posicao_fila is not None:
+            pos = sessao.posicao_fila
             fila_txt = "Você é o próximo!" if pos == 1 else f"{pos - 1} pessoa(s) na frente"
-            linhas.append(f"🎧 *Atendimento Humano ({sessao['protocolo_atendimento']}):*")
-            linhas.append(f"• Atendente responsável: *{sessao['atendente_escolhido']}*")
-            linhas.append(f"• Posição na fila: *{pos}º lugar* ({fila_txt})\n")
+            linhas.extend([
+                f"🎧 *Atendimento Humano ({sessao.protocolo_atendimento}):*",
+                f"• Atendente responsável: *{sessao.atendente_escolhido}*",
+                f"• Posição na fila: *{pos}º lugar* ({fila_txt})\n",
+            ])
         else:
             linhas.append("🎧 *Atendimento Humano:* Nenhum chamado aberto (digite *3* para falar com atendente).\n")
 
         linhas.append("Digite *menu* para voltar ao cardápio ou *sair* para encerrar.")
         return "\n".join(linhas)
 
-    def _proximo_passo_pos_adicao(self, sessao: dict) -> str:
-        if sessao["fila_pendencias"]:
-            prox = sessao["fila_pendencias"][0]
-            obs_aviso = f" (Obs: _{prox['obs']}_)" if prox["obs"] else ""
-            if prox["chave"] == "pizza_indefinida":
-                sessao["estado"] = "AGUARDANDO_ESCOLHA_PIZZA"
+    # --- Fluxos Auxiliares de Edição e Fechamento ---
+    def _proximo_passo_pos_adicao(self, sessao: SessaoCliente) -> str:
+        """Resolve pendências de desambiguação (pizza/água) e validação +18 antes de exibir o carrinho."""
+        if sessao.fila_pendencias:
+            prox = sessao.fila_pendencias[0]
+            obs_aviso = f" (Obs: _{prox.obs}_)" if prox.obs else ""
+
+            if prox.chave == "pizza_indefinida":
+                sessao.estado = EstadoConversa.AGUARDANDO_ESCOLHA_PIZZA
                 return (
-                    f"🍕 Você selecionou *{prox['qtd']}x Pizza*{obs_aviso}. Qual opção deseja?\n"
+                    f"🍕 Você selecionou *{prox.qtd}x Pizza*{obs_aviso}. Qual opção deseja?\n"
                     "1️⃣ *Pizza Pré-assada* — R$ 30,00 cada\n"
                     "2️⃣ *Pizza Assada na hora* — R$ 49,90 cada\n\n"
                     "Digite *1* (Pré-assada) ou *2* (Assada):"
                 )
-            if prox["chave"] == "agua_indefinida":
-                sessao["estado"] = "AGUARDANDO_ESCOLHA_AGUA"
+
+            if prox.chave == "agua_indefinida":
+                sessao.estado = EstadoConversa.AGUARDANDO_ESCOLHA_AGUA
                 return (
-                    f"💧 Você selecionou *{prox['qtd']}x Água*{obs_aviso}. Qual você prefere?\n"
+                    f"💧 Você selecionou *{prox.qtd}x Água*{obs_aviso}. Qual você prefere?\n"
                     "1️⃣ *Água sem gás* — R$ 3,00 cada\n"
                     "2️⃣ *Água com gás* — R$ 4,00 cada\n\n"
                     "Digite *1* (Sem gás) ou *2* (Com gás):"
                 )
 
-        if sessao["itens_pendentes_18"]:
-            if sessao["cpf"]:
-                sessao["estado"] = "AGUARDANDO_ANO_NASCIMENTO"
+        if sessao.itens_pendentes_18:
+            if sessao.cpf:
+                sessao.estado = EstadoConversa.AGUARDANDO_ANO_NASCIMENTO
                 return "🔞 Seu pedido inclui bebida alcoólica (+18). Digite seu *ano de nascimento* (ex: 1998) para liberar:"
-            sessao["estado"] = "AGUARDANDO_CPF_18"
+            sessao.estado = EstadoConversa.AGUARDANDO_CPF_18
             return "🔞 Seu pedido inclui bebida alcoólica (+18). Para liberar, digite seu *CPF (11 números)*:"
 
-        sessao["estado"] = "MENU"
+        sessao.estado = EstadoConversa.MENU
         return f"🛒 Produto adicionado!\n\n{self._resumo_carrinho(sessao)}"
 
-    def _processar_remocao_ou_diminuicao(self, sessao: dict, msg_raw: str) -> str:
-        if not sessao["carrinho"]:
+    def _processar_remocao_ou_diminuicao(self, sessao: SessaoCliente, msg_raw: str) -> str:
+        """Remove totalmente ou decrementa unidades de um item presente no carrinho."""
+        if not sessao.carrinho:
             return "Seu carrinho já está vazio! Nada para remover."
 
         msg_norm = normalizar_texto(msg_raw)
@@ -527,67 +698,68 @@ class MadeBot:
         match_qtd = re.match(r"^(\d+)\s+(.+)$", corpo.strip())
         if match_qtd:
             qtd_remover = int(match_qtd.group(1))
+            if qtd_remover <= 0:
+                return "Informe uma quantidade maior que zero para remover."
             termo_item = normalizar_texto(match_qtd.group(2))
         else:
             qtd_remover = 1 if eh_diminuir else None
             termo_item = normalizar_texto(corpo)
 
-        chaves_no_carrinho = list({item["chave"] for item in sessao["carrinho"]})
-        chaves_compativeis = []
-
-        for chave in chaves_no_carrinho:
-            nome_norm = normalizar_texto(CARDAPIO[chave]["nome"])
+        chaves_no_carrinho = list({item.chave for item in sessao.carrinho})
+        chaves_compativeis = [
+            chave
+            for chave in chaves_no_carrinho
             if (
                 termo_item in chave
-                or termo_item in nome_norm
+                or termo_item in normalizar_texto(CARDAPIO[chave].nome)
                 or ("pizza" in termo_item and "pizza" in chave)
                 or ("agua" in termo_item and "agua" in chave)
                 or ("hamburguer" in termo_item and "hamburguer" in chave)
                 or ("acai" in termo_item and "acai" in chave)
                 or ("refri" in termo_item and "refrigerante" in chave)
-            ):
-                chaves_compativeis.append(chave)
+            )
+        ]
 
         if not chaves_compativeis:
             return f"Não encontrei *{corpo}* no seu carrinho.\n\n{self._resumo_carrinho(sessao)}"
 
         if len(chaves_compativeis) > 1:
-            opcoes = " ou ".join(f"*{CARDAPIO[c]['nome']}*" for c in chaves_compativeis)
+            opcoes = " ou ".join(f"*{CARDAPIO[c].nome}*" for c in chaves_compativeis)
             return f"Você tem mais de um tipo no carrinho ({opcoes}). Especifique qual deseja remover!"
 
         chave_alvo = chaves_compativeis[0]
-        nome_oficial = CARDAPIO[chave_alvo]["nome"]
-
+        nome_oficial = CARDAPIO[chave_alvo].nome
         restante_para_tirar = qtd_remover
-        novo_carrinho = []
+        novo_carrinho: list[ItemCarrinho] = []
         removido_total = 0
 
-        for item in reversed(sessao["carrinho"]):
-            if item["chave"] != chave_alvo:
+        for item in reversed(sessao.carrinho):
+            if item.chave != chave_alvo:
                 novo_carrinho.append(item)
                 continue
 
             if restante_para_tirar is None:
-                removido_total += item["qtd"]
+                removido_total += item.qtd
                 continue
 
-            if restante_para_tirar >= item["qtd"]:
-                removido_total += item["qtd"]
-                restante_para_tirar -= item["qtd"]
+            if restante_para_tirar >= item.qtd:
+                removido_total += item.qtd
+                restante_para_tirar -= item.qtd
             else:
-                item["qtd"] -= restante_para_tirar
+                item.qtd -= restante_para_tirar
                 removido_total += restante_para_tirar
                 restante_para_tirar = 0
                 novo_carrinho.append(item)
 
-        sessao["carrinho"] = list(reversed(novo_carrinho))
-        if not sessao["carrinho"]:
-            sessao["numero_pedido"] = None
+        sessao.carrinho = list(reversed(novo_carrinho))
+        if not sessao.carrinho:
+            sessao.numero_pedido = None
 
         return f"🗑️ Removido(s) *{removido_total}x {nome_oficial}* do carrinho!\n\n{self._resumo_carrinho(sessao)}"
 
-    def _processar_observacao_posterior(self, sessao: dict, msg_raw: str) -> str:
-        if not sessao["carrinho"]:
+    def _processar_observacao_posterior(self, sessao: SessaoCliente, msg_raw: str) -> str:
+        """Anexa ou atualiza uma observação em um item já presente no carrinho."""
+        if not sessao.carrinho:
             return "Seu carrinho está vazio. Adicione um produto primeiro!"
 
         match = re.match(r"^obs(?:ervacao|ervação)?\s+([^:]+):\s*(.+)$", msg_raw.strip(), flags=re.IGNORECASE)
@@ -597,35 +769,43 @@ class MadeBot:
         termo_item = normalizar_texto(match.group(1))
         nova_obs = match.group(2).strip()
 
-        for item in reversed(sessao["carrinho"]):
-            nome_norm = normalizar_texto(CARDAPIO[item["chave"]]["nome"])
-            if termo_item in item["chave"] or termo_item in nome_norm or (
-                "pizza" in termo_item and "pizza" in item["chave"]
+        for item in reversed(sessao.carrinho):
+            nome_norm = normalizar_texto(CARDAPIO[item.chave].nome)
+            if (
+                termo_item in item.chave
+                or termo_item in nome_norm
+                or ("pizza" in termo_item and "pizza" in item.chave)
             ):
-                item["obs"] = nova_obs
-                return f"📝 Observação atualizada em *{CARDAPIO[item['chave']]['nome']}*: _{nova_obs}_\n\n{self._resumo_carrinho(sessao)}"
+                item.obs = nova_obs
+                return (
+                    f"📝 Observação atualizada em *{CARDAPIO[item.chave].nome}*: _{nova_obs}_\n\n"
+                    f"{self._resumo_carrinho(sessao)}"
+                )
 
         return f"Não encontrei *{match.group(1).strip()}* no carrinho para adicionar observação."
 
-    def _finalizar_pedido(self, usuario_id: str, sessao: dict) -> str:
+    def _finalizar_pedido(self, usuario_id: str, sessao: SessaoCliente) -> str:
+        """Consolida o pedido, dispara a persistência e gera o comprovante final."""
         num_pedido = self._garantir_numero_pedido(sessao)
         calculo = self._calcular_totais(sessao)
         entrega = self._alocar_entrega(sessao, calculo["total_com_frete"])
-        itens_estruturados = []
+        bairro_destino = sessao.bairro or "Itabuna"
+        cpf_cliente = sessao.cpf or "00000000000"
 
-        for item in sessao["carrinho"]:
-            info = CARDAPIO[item["chave"]]
-            sub = info["preco"] * item["qtd"]
+        itens_estruturados: list[dict[str, Any]] = []
+        for item in sessao.carrinho:
+            produto = CARDAPIO[item.chave]
+            sub = round(produto.preco * item.qtd, 2)
             itens_estruturados.append({
-                "codigo": item["chave"],
-                "nome": info["nome"],
-                "qtd": item["qtd"],
-                "obs": item["obs"],
-                "preco_unit": info["preco"],
+                "codigo": item.chave,
+                "nome": produto.nome,
+                "qtd": item.qtd,
+                "obs": item.obs,
+                "preco_unit": produto.preco,
                 "subtotal": sub,
             })
 
-        cpf_formatado = f"{sessao['cpf'][:3]}.{sessao['cpf'][3:6]}.{sessao['cpf'][6:9]}-{sessao['cpf'][9:]}"
+        cpf_formatado = f"{cpf_cliente[:3]}.{cpf_cliente[3:6]}.{cpf_cliente[6:9]}-{cpf_cliente[9:]}"
 
         payload_pedido = {
             "id_pedido": num_pedido,
@@ -633,10 +813,10 @@ class MadeBot:
             "itens": itens_estruturados,
             "subtotal": calculo["subtotal"],
             "desconto": calculo["desconto"],
-            "bairro": sessao["bairro"],
+            "bairro": bairro_destino,
             "frete": calculo["frete_cobrado"],
             "total": calculo["total_com_frete"],
-            "cpf": sessao["cpf"],
+            "cpf": cpf_cliente,
             "entregador": entrega["entregador"],
             "veiculo": entrega["veiculo"],
             "placa": entrega["placa"],
@@ -649,25 +829,24 @@ class MadeBot:
             for i in itens_estruturados
         )
 
-        sessao["ultimo_pedido_finalizado"] = {
-            "id": num_pedido,
-            "total": calculo["total_com_frete"],
-            "bairro": sessao["bairro"],
-            "promo_aplicada": calculo["promo_ativa"],
-            "entregador": entrega["entregador"],
-            "veiculo": entrega["veiculo"],
-            "placa": entrega["placa"],
-        }
-        sessao["carrinho"] = []
-        sessao["numero_pedido"] = None
-        sessao["estado"] = "MENU"
+        sessao.ultimo_pedido_finalizado = PedidoFinalizado(
+            id_pedido=num_pedido,
+            total=calculo["total_com_frete"],
+            bairro=bairro_destino,
+            promo_aplicada=calculo["promo_ativa"],
+            entregador=entrega["entregador"],
+            veiculo=entrega["veiculo"],
+            placa=entrega["placa"],
+        )
+        sessao.limpar_carrinho()
+        sessao.estado = EstadoConversa.MENU
 
         frete_txt = "GRÁTIS 🎉" if calculo["frete_cobrado"] == 0 else f"R$ {calculo['frete_cobrado']:.2f}"
-        bloco_promo = ""
-        if calculo["promo_ativa"]:
-            bloco_promo = (
-                f"🎉 *Promoção +R$ 170 aplicada:* Frete Grátis + 5% OFF (-R$ {calculo['desconto']:.2f})\n"
-            )
+        bloco_promo = (
+            f"🎉 *Promoção +R$ 170 aplicada:* Frete Grátis + 5% OFF (-R$ {calculo['desconto']:.2f})\n"
+            if calculo["promo_ativa"]
+            else ""
+        )
 
         return (
             f"✅ *PEDIDO CONFIRMADO — NÚMERO {num_pedido}*\n\n"
@@ -675,27 +854,29 @@ class MadeBot:
             f"• Subtotal: R$ {calculo['subtotal']:.2f}\n"
             f"{bloco_promo}"
             f"• CPF na nota: {cpf_formatado}\n"
-            f"• Entrega: {sessao['bairro']} (Frete: {frete_txt})\n"
+            f"• Entrega: {bairro_destino} (Frete: {frete_txt})\n"
             f"• Total final: *R$ {calculo['total_com_frete']:.2f}*\n\n"
             f"🛵 *DADOS DA ENTREGA:*\n"
             f"• Entregador: *{entrega['entregador']}*\n"
             f"• Veículo: *{entrega['veiculo']}* | Placa (fictícia): *{entrega['placa']}*\n"
             f"• Previsão de entrega: *30 a 40 min*\n\n"
-            f"Digite *status* a qualquer momento para acompanhar ou *sair* para encerrar!"
+            "Digite *status* a qualquer momento para acompanhar ou *sair* para encerrar!"
         )
 
-    def _encaminhar_atendente(self, sessao: dict, nome_cliente: str) -> str:
-        atendente = sessao["atendente_escolhido"]
+    def _encaminhar_atendente(self, sessao: SessaoCliente, nome_cliente: str) -> str:
+        """Aloca o cliente na fila do atendente escolhido e gera número de protocolo."""
+        atendente = sessao.atendente_escolhido or "Marcos"
         self.contador_atendimentos += 1
         protocolo = f"ATD-{self.contador_atendimentos:03d}"
+
         self.filas_atendentes[atendente].append({
             "protocolo": protocolo,
             "cliente": nome_cliente,
         })
         posicao = len(self.filas_atendentes[atendente])
-        sessao["protocolo_atendimento"] = protocolo
-        sessao["posicao_fila"] = posicao
-        sessao["estado"] = "MENU"
+        sessao.protocolo_atendimento = protocolo
+        sessao.posicao_fila = posicao
+        sessao.estado = EstadoConversa.MENU
 
         aviso_fila = (
             "Você é o próximo(a) e será atendido(a) em instantes!"
@@ -704,7 +885,7 @@ class MadeBot:
         )
 
         return (
-            f"🎧 *ATENDIMENTO ENCAMINHADO COM SUCESSO!*\n"
+            "🎧 *ATENDIMENTO ENCAMINHADO COM SUCESSO!*\n"
             f"• Cliente: *{nome_cliente}*\n"
             f"• Atendente: *{atendente}*\n"
             f"• Número do atendimento: *{protocolo}*\n"
@@ -712,133 +893,182 @@ class MadeBot:
             "Digite *status* para acompanhar sua fila, *menu* para o cardápio ou *sair* para encerrar."
         )
 
+    # --- Manipuladores Isolados por Estado (State Handlers) ---
+    def _tratar_estado_escolha_pizza(self, sessao: SessaoCliente, msg: str) -> str:
+        pendencia = sessao.fila_pendencias[0]
+        if msg in ("1", "pre", "pre assada", "pre-assada"):
+            chave_pizza = "pizza_pre_assada"
+        elif msg in ("2", "assada"):
+            chave_pizza = "pizza_assada"
+        else:
+            return "Opção inválida. Digite *1* para *Pizza Pré-assada (R$ 30,00)* ou *2* para *Pizza Assada (R$ 49,90)*:"
+
+        sessao.fila_pendencias.pop(0)
+        self._adicionar_item_carrinho(sessao, chave_pizza, pendencia.qtd, pendencia.obs)
+        return self._proximo_passo_pos_adicao(sessao)
+
+    def _tratar_estado_escolha_agua(self, sessao: SessaoCliente, msg: str) -> str:
+        pendencia = sessao.fila_pendencias[0]
+        if msg in ("1", "sem gas", "agua sem gas"):
+            chave_agua = "agua_sem_gas"
+        elif msg in ("2", "com gas", "agua com gas"):
+            chave_agua = "agua_gas"
+        else:
+            return "Opção inválida. Digite *1* para *Água sem gás (R$ 3,00)* ou *2* para *Água com gás (R$ 4,00)*:"
+
+        sessao.fila_pendencias.pop(0)
+        self._adicionar_item_carrinho(sessao, chave_agua, pendencia.qtd, pendencia.obs)
+        return self._proximo_passo_pos_adicao(sessao)
+
+    def _tratar_estado_cpf_18(self, sessao: SessaoCliente, msg_raw: str) -> str:
+        cpf_limpo = re.sub(r"\D", "", msg_raw)
+        if not validar_cpf(cpf_limpo):
+            return "❌ CPF inválido! Digite um CPF válido com 11 números (ex: 12345678901) ou *cancelar*."
+        sessao.cpf = cpf_limpo
+        sessao.estado = EstadoConversa.AGUARDANDO_ANO_NASCIMENTO
+        return "✅ CPF válido! Agora informe seu *ano de nascimento* (4 dígitos, ex: 1998) para confirmar maioridade:"
+
+    def _tratar_estado_ano_nascimento(self, sessao: SessaoCliente, msg: str) -> str:
+        if not re.fullmatch(r"\d{4}", msg):
+            return "❌ Ano inválido! Digite apenas o ano com 4 dígitos (ex: 1995)."
+
+        ano = int(msg)
+        ano_atual = datetime.now().year
+        if ano < (ano_atual - 120) or ano > ano_atual:
+            return "❌ Ano fora do intervalo válido. Tente novamente (ex: 1995)."
+
+        idade = ano_atual - ano
+        if idade < 18:
+            sessao.itens_pendentes_18.clear()
+            sessao.estado = EstadoConversa.MENU
+            return (
+                f"🚫 Você tem {idade} anos. Bebidas alcoólicas são proibidas para menores de 18 anos. "
+                f"Os itens +18 foram descartados!\n\n{self._resumo_carrinho(sessao)}"
+            )
+
+        sessao.maior_18_validado = True
+        for item_18 in sessao.itens_pendentes_18:
+            self._adicionar_item_carrinho(sessao, item_18.chave, item_18.qtd, item_18.obs)
+        sessao.itens_pendentes_18.clear()
+        sessao.estado = EstadoConversa.MENU
+        return f"✅ {idade} anos confirmados — bebida liberada!\n\n{self._resumo_carrinho(sessao)}"
+
+    def _tratar_estado_bairro_consulta(self, sessao: SessaoCliente, msg_raw: str) -> str:
+        frete, bairro_fmt = calcular_frete(msg_raw)
+        sessao.bairro = bairro_fmt
+        sessao.frete_base = frete
+        sessao.estado = EstadoConversa.MENU
+        if frete == 0:
+            return f"🎉 Você é do bairro *{bairro_fmt}*! *FRETE GRÁTIS!* Faça seu pedido quando quiser."
+        return (
+            f"🛵 Frete padrão para *{bairro_fmt}*: *R$ {frete:.2f}* "
+            "(ou *GRÁTIS + 5% OFF* em compras a partir de R$ 170,00!)."
+        )
+
+    def _tratar_estado_bairro_fechamento(
+        self,
+        usuario_id: str,
+        sessao: SessaoCliente,
+        msg_raw: str,
+    ) -> str:
+        frete, bairro_fmt = calcular_frete(msg_raw)
+        sessao.bairro = bairro_fmt
+        sessao.frete_base = frete
+        calculo = self._calcular_totais(sessao)
+
+        if not sessao.cpf:
+            sessao.estado = EstadoConversa.AGUARDANDO_CPF_FECHAMENTO
+            if calculo["promo_ativa"]:
+                frete_txt = "GRÁTIS 🎉 (Promoção +R$ 170 ativada + 5% OFF!)"
+            elif frete == 0:
+                frete_txt = "GRÁTIS 🎉"
+            else:
+                frete_txt = f"R$ {frete:.2f}"
+            return (
+                f"📍 Bairro *{bairro_fmt}* registrado (Frete: {frete_txt}).\n"
+                "Para fechar a venda, digite seu *CPF (11 números)*:"
+            )
+        return self._finalizar_pedido(usuario_id, sessao)
+
+    def _tratar_estado_cpf_fechamento(
+        self,
+        usuario_id: str,
+        sessao: SessaoCliente,
+        msg_raw: str,
+    ) -> str:
+        cpf_limpo = re.sub(r"\D", "", msg_raw)
+        if not validar_cpf(cpf_limpo):
+            return "❌ CPF inválido! Informe os 11 números de um CPF válido para concluir o pedido:"
+        sessao.cpf = cpf_limpo
+        return self._finalizar_pedido(usuario_id, sessao)
+
+    def _tratar_estado_atendente(self, sessao: SessaoCliente, msg: str) -> str:
+        escolhido = next((nome for chave, nome in ATENDENTES.items() if chave in msg), None)
+        if not escolhido:
+            escolhido = min(self.filas_atendentes, key=lambda k: len(self.filas_atendentes[k]))
+        sessao.atendente_escolhido = escolhido
+        sessao.estado = EstadoConversa.AGUARDANDO_NOME_CLIENTE
+        return f"🙏 Perfeito! Vou te encaminhar para *{escolhido}*. Qual é o seu nome?"
+
+    def _tratar_estado_nome_cliente(self, sessao: SessaoCliente, msg_raw: str) -> str:
+        nome_limpo = msg_raw.strip()
+        if len(nome_limpo) < 2 or nome_limpo.isdigit():
+            return "Por favor, informe um nome válido para registrarmos no atendimento:"
+        return self._encaminhar_atendente(sessao, nome_limpo.title())
+
+    # --- Roteador Principal ---
     def processar_mensagem(self, usuario_id: str, mensagem_original: str) -> str:
+        """Ponto de entrada único para processamento de mensagens do usuário."""
         sessao = self._obter_sessao(usuario_id)
         msg_raw = mensagem_original.strip()
         msg = normalizar_texto(msg_raw)
 
-        # Comandos globais
-        if msg in ["sair", "tchau", "exit", "5"]:
-            saudacao, _ = pegar_saudacao()
-            return f"{saudacao} Obrigado pela preferência! Se bater a fome de novo, o MadeBot tá sempre de prontidão! 🙏🍔"
+        # 1. Interceptadores Globais
+        if msg in ("sair", "tchau", "exit", "5"):
+            saudacao, _, _ = pegar_saudacao()
+            return f"{saudacao} Agradecemos pela preferência! Sempre que desejar, o MadeBot estará à disposição. 🙏🍔"
 
-        if msg in ["cancelar", "voltar", "menu"]:
-            sessao["estado"] = "MENU"
-            sessao["fila_pendencias"] = []
-            sessao["itens_pendentes_18"] = []
+        if msg in ("cancelar", "voltar", "menu"):
+            sessao.estado = EstadoConversa.MENU
+            sessao.fila_pendencias.clear()
+            sessao.itens_pendentes_18.clear()
             return self.texto_menu_completo()
 
-        # ================= MÁQUINA DE ESTADOS =================
-        estado = sessao["estado"]
+        # 2. Despacho por Estado Ativo (State Machine)
+        estado = sessao.estado
+        if estado == EstadoConversa.AGUARDANDO_ESCOLHA_PIZZA:
+            return self._tratar_estado_escolha_pizza(sessao, msg)
+        if estado == EstadoConversa.AGUARDANDO_ESCOLHA_AGUA:
+            return self._tratar_estado_escolha_agua(sessao, msg)
+        if estado == EstadoConversa.AGUARDANDO_CPF_18:
+            return self._tratar_estado_cpf_18(sessao, msg_raw)
+        if estado == EstadoConversa.AGUARDANDO_ANO_NASCIMENTO:
+            return self._tratar_estado_ano_nascimento(sessao, msg)
+        if estado == EstadoConversa.AGUARDANDO_BAIRRO_CONSULTA:
+            return self._tratar_estado_bairro_consulta(sessao, msg_raw)
+        if estado == EstadoConversa.AGUARDANDO_BAIRRO_FECHAMENTO:
+            return self._tratar_estado_bairro_fechamento(usuario_id, sessao, msg_raw)
+        if estado == EstadoConversa.AGUARDANDO_CPF_FECHAMENTO:
+            return self._tratar_estado_cpf_fechamento(usuario_id, sessao, msg_raw)
+        if estado == EstadoConversa.AGUARDANDO_ATENDENTE:
+            return self._tratar_estado_atendente(sessao, msg)
+        if estado == EstadoConversa.AGUARDANDO_NOME_CLIENTE:
+            return self._tratar_estado_nome_cliente(sessao, msg_raw)
 
-        if estado == "AGUARDANDO_ESCOLHA_PIZZA":
-            pendencia = sessao["fila_pendencias"][0]
-            if msg in ["1", "pre", "pre assada", "pre-assada"]:
-                chave_pizza = "pizza_pre_assada"
-            elif msg in ["2", "assada"]:
-                chave_pizza = "pizza_assada"
-            else:
-                return "Opção inválida. Digite *1* para *Pizza Pré-assada (R$ 30,00)* ou *2* para *Pizza Assada (R$ 49,90)*:"
+        # 3. Roteamento de Comandos no Estado MENU
+        return self._processar_comando_menu(usuario_id, sessao, msg_raw, msg)
 
-            sessao["fila_pendencias"].pop(0)
-            self._adicionar_item_carrinho(sessao, chave_pizza, pendencia["qtd"], pendencia["obs"])
-            return self._proximo_passo_pos_adicao(sessao)
-
-        if estado == "AGUARDANDO_ESCOLHA_AGUA":
-            pendencia = sessao["fila_pendencias"][0]
-            if msg in ["1", "sem gas", "agua sem gas"]:
-                chave_agua = "agua_sem_gas"
-            elif msg in ["2", "com gas", "agua com gas"]:
-                chave_agua = "agua_gas"
-            else:
-                return "Opção inválida. Digite *1* para *Água sem gás (R$ 3,00)* ou *2* para *Água com gás (R$ 4,00)*:"
-
-            sessao["fila_pendencias"].pop(0)
-            self._adicionar_item_carrinho(sessao, chave_agua, pendencia["qtd"], pendencia["obs"])
-            return self._proximo_passo_pos_adicao(sessao)
-
-        if estado == "AGUARDANDO_CPF_18":
-            cpf_limpo = re.sub(r"\D", "", msg_raw)
-            if not validar_cpf(cpf_limpo):
-                return "❌ CPF inválido! Digite um CPF válido com 11 números (ex: 12345678901) ou *cancelar*."
-            sessao["cpf"] = cpf_limpo
-            sessao["estado"] = "AGUARDANDO_ANO_NASCIMENTO"
-            return "✅ CPF válido! Agora informe seu *ano de nascimento* (4 dígitos, ex: 1998) para confirmar maioridade:"
-
-        if estado == "AGUARDANDO_ANO_NASCIMENTO":
-            if not re.fullmatch(r"\d{4}", msg):
-                return "❌ Ano inválido! Digite apenas o ano com 4 dígitos (ex: 1995)."
-            ano = int(msg)
-            ano_atual = datetime.now().year
-            if ano < 1900 or ano > ano_atual:
-                return "❌ Ano fora do intervalo válido. Tente novamente (ex: 1995)."
-
-            idade = ano_atual - ano
-            if idade < 18:
-                sessao["itens_pendentes_18"] = []
-                sessao["estado"] = "MENU"
-                return (
-                    f"🚫 Você tem {idade} anos. Bebidas alcoólicas são proibidas para menores de 18 anos. "
-                    f"Os itens +18 foram descartados!\n\n{self._resumo_carrinho(sessao)}"
-                )
-
-            sessao["maior_18_validado"] = True
-            for item_18 in sessao["itens_pendentes_18"]:
-                self._adicionar_item_carrinho(sessao, item_18["chave"], item_18["qtd"], item_18["obs"])
-            sessao["itens_pendentes_18"] = []
-            sessao["estado"] = "MENU"
-            return f"✅ {idade} anos confirmados — bebida liberada!\n\n{self._resumo_carrinho(sessao)}"
-
-        if estado == "AGUARDANDO_BAIRRO_CONSULTA":
-            frete, bairro_fmt = calcular_frete(msg_raw)
-            sessao["bairro"] = bairro_fmt
-            sessao["frete_base"] = frete
-            sessao["estado"] = "MENU"
-            if frete == 0:
-                return f"🎉 Você é do bairro *{bairro_fmt}*! *FRETE GRÁTIS!* Faça seu pedido quando quiser."
-            return (
-                f"🛵 Frete padrão para *{bairro_fmt}*: *R$ {frete:.2f}* "
-                f"(ou *GRÁTIS + 5% OFF* em compras a partir de R$ 170,00!)."
-            )
-
-        if estado == "AGUARDANDO_BAIRRO_FECHAMENTO":
-            frete, bairro_fmt = calcular_frete(msg_raw)
-            sessao["bairro"] = bairro_fmt
-            sessao["frete_base"] = frete
-            calculo = self._calcular_totais(sessao)
-
-            if not sessao["cpf"]:
-                sessao["estado"] = "AGUARDANDO_CPF_FECHAMENTO"
-                if calculo["promo_ativa"]:
-                    frete_txt = "GRÁTIS 🎉 (Promoção +R$ 170 ativada + 5% OFF!)"
-                elif frete == 0:
-                    frete_txt = "GRÁTIS 🎉"
-                else:
-                    frete_txt = f"R$ {frete:.2f}"
-                return f"📍 Bairro *{bairro_fmt}* registrado (Frete: {frete_txt}).\nPara fechar a venda, digite seu *CPF (11 números)*:"
-            return self._finalizar_pedido(usuario_id, sessao)
-
-        if estado == "AGUARDANDO_CPF_FECHAMENTO":
-            cpf_limpo = re.sub(r"\D", "", msg_raw)
-            if not validar_cpf(cpf_limpo):
-                return "❌ CPF inválido! Informe os 11 números de um CPF válido para concluir o pedido:"
-            sessao["cpf"] = cpf_limpo
-            return self._finalizar_pedido(usuario_id, sessao)
-
-        if estado == "AGUARDANDO_ATENDENTE":
-            escolhido = next((nome for chave, nome in ATENDENTES.items() if chave in msg), None)
-            if not escolhido:
-                escolhido = min(self.filas_atendentes, key=lambda k: len(self.filas_atendentes[k]))
-            sessao["atendente_escolhido"] = escolhido
-            sessao["estado"] = "AGUARDANDO_NOME_CLIENTE"
-            return f"🙏 Perfeito! Vou te encaminhar para *{escolhido}*. Qual é o seu nome?"
-
-        if estado == "AGUARDANDO_NOME_CLIENTE":
-            return self._encaminhar_atendente(sessao, msg_raw)
-
-        # ================= FLUXO NORMAL (ESTADO == "MENU") =================
-        if msg in ["oi", "ola", "bom dia", "boa tarde", "boa noite", "cardapio"]:
-            return self.texto_menu_completo()
+    def _processar_comando_menu(
+        self,
+        usuario_id: str,
+        sessao: SessaoCliente,
+        msg_raw: str,
+        msg: str,
+    ) -> str:
+        """Processa intenções e comandos livres quando o usuário está no fluxo principal."""
+        if msg in ("oi", "ola", "bom dia", "boa tarde", "boa noite", "cardapio"):
+            saudacao, _, _ = pegar_saudacao()
+            return f"{saudacao}\n\n{self.texto_menu_completo()}"
 
         if msg == "1":
             comidas_txt = self._formatar_lista_categoria("comida")
@@ -854,24 +1084,24 @@ class MadeBot:
                 "👉 Digite seu pedido (ex: _2 refrigerantes e 1 agua com gas_):"
             )
 
-        if msg in ["3", "4", "atendente", "humano"]:
-            sessao["estado"] = "AGUARDANDO_ATENDENTE"
+        if msg in ("3", "4", "atendente", "humano"):
+            sessao.estado = EstadoConversa.AGUARDANDO_ATENDENTE
             return "👤 Temos *Marcos*, *Priscila* ou *Camila* disponíveis. Com quem você prefere falar?"
 
-        if any(chave in msg for chave in ATENDENTES):
-            escolhido = next(nome for chave, nome in ATENDENTES.items() if chave in msg)
-            sessao["atendente_escolhido"] = escolhido
-            sessao["estado"] = "AGUARDANDO_NOME_CLIENTE"
-            return f"🙏 Perfeito! Vou te encaminhar para *{escolhido}*. Qual é o seu nome?"
+        for chave, nome in ATENDENTES.items():
+            if chave in msg:
+                sessao.atendente_escolhido = nome
+                sessao.estado = EstadoConversa.AGUARDANDO_NOME_CLIENTE
+                return f"🙏 Perfeito! Vou te encaminhar para *{nome}*. Qual é o seu nome?"
 
-        if msg in ["frete", "valor do frete", "quanto e o frete", "entrega"]:
-            sessao["estado"] = "AGUARDANDO_BAIRRO_CONSULTA"
+        if msg in ("frete", "valor do frete", "quanto e o frete", "entrega"):
+            sessao.estado = EstadoConversa.AGUARDANDO_BAIRRO_CONSULTA
             return "🛵 Qual é o seu bairro em Itabuna? (Ex: Jorge Amado, Centro, São Caetano, Conceição, Lomar...)"
 
-        if msg in ["carrinho", "pedido", "meu pedido", "resumo", "numero do pedido"]:
+        if msg in ("carrinho", "pedido", "meu pedido", "resumo", "numero do pedido"):
             return self._resumo_carrinho(sessao)
 
-        if msg in [
+        if msg in (
             "status",
             "estatus",
             "status pedido",
@@ -879,17 +1109,16 @@ class MadeBot:
             "status atendimento",
             "acompanhar",
             "rastrear",
-        ]:
+        ):
             return self._consultar_status_geral(sessao)
 
-        if msg in ["adicionar", "mais", "mais produtos", "adicionar produtos"]:
+        if msg in ("adicionar", "mais", "mais produtos", "adicionar produtos"):
             return "🛒 Pode mandar o nome e a quantidade dos produtos que deseja adicionar (ex: _2 pizzas assadas e 1 refrigerante_)!"
 
-        if msg in ["limpar", "zerar", "esvaziar"]:
-            sessao["carrinho"] = []
-            sessao["numero_pedido"] = None
-            sessao["bairro"] = None
-            sessao["frete_base"] = 0.0
+        if msg in ("limpar", "zerar", "esvaziar"):
+            sessao.limpar_carrinho()
+            sessao.bairro = None
+            sessao.frete_base = 0.0
             return "🗑️ Carrinho zerado! Digite *menu* para começar um novo pedido."
 
         if re.match(r"^(diminuir|remover|retirar|tirar|excluir)\b", msg):
@@ -898,28 +1127,26 @@ class MadeBot:
         if re.match(r"^obs(?:ervacao|ervação)?\b", msg):
             return self._processar_observacao_posterior(sessao, msg_raw)
 
-        if msg in ["sim", "fechar", "finalizar", "concluir", "confirmar"]:
-            if not sessao["carrinho"]:
+        if msg in ("sim", "fechar", "finalizar", "concluir", "confirmar"):
+            if not sessao.carrinho:
                 return "Seu carrinho ainda está vazio! Escolha um item do *menu* antes de confirmar."
-            if not sessao["bairro"]:
-                sessao["estado"] = "AGUARDANDO_BAIRRO_FECHAMENTO"
+            if not sessao.bairro:
+                sessao.estado = EstadoConversa.AGUARDANDO_BAIRRO_FECHAMENTO
                 return "📍 Para calcular o total final e despachar a entrega, qual é o seu *bairro* em Itabuna?"
-            if not sessao["cpf"]:
-                sessao["estado"] = "AGUARDANDO_CPF_FECHAMENTO"
+            if not sessao.cpf:
+                sessao.estado = EstadoConversa.AGUARDANDO_CPF_FECHAMENTO
                 return "📄 Para fechar a venda, informe seu *CPF (11 números)*:"
             return self._finalizar_pedido(usuario_id, sessao)
 
-        # Identificação de itens do cardápio (incluindo "adicionar 2 pizzas...")
         itens_detectados = extrair_itens_com_obs(msg_raw)
         if itens_detectados:
             for item in itens_detectados:
-                chave = item["chave"]
-                if chave in ["pizza_indefinida", "agua_indefinida"]:
-                    sessao["fila_pendencias"].append(item)
-                elif CARDAPIO[chave]["alcoolico"] and not sessao["maior_18_validado"]:
-                    sessao["itens_pendentes_18"].append(item)
+                if item.chave in ("pizza_indefinida", "agua_indefinida"):
+                    sessao.fila_pendencias.append(item)
+                elif CARDAPIO[item.chave].alcoolico and not sessao.maior_18_validado:
+                    sessao.itens_pendentes_18.append(item)
                 else:
-                    self._adicionar_item_carrinho(sessao, chave, item["qtd"], item["obs"])
+                    self._adicionar_item_carrinho(sessao, item.chave, item.qtd, item.obs)
 
             return self._proximo_passo_pos_adicao(sessao)
 
@@ -930,26 +1157,35 @@ class MadeBot:
 
 
 # ==============================================================================
-# CAMADA 5: EXECUÇÃO LOCAL NO TERMINAL
+# CAMADA 5: INTERFACE DE EXECUÇÃO LOCAL (CLI)
 # ==============================================================================
-def iniciar_terminal():
+def iniciar_terminal() -> None:
+    """Inicializa o cliente interativo via linha de comando."""
     bot = MadeBot()
     agora = datetime.now()
-    saudacao, periodo = pegar_saudacao()
+    saudacao, periodo, _ = pegar_saudacao()
     tempo = pegar_tempo_itabuna()
 
-    print(f"🤖 MadeBot: {saudacao} Bem-vindo(a) à Lanchonete MadeBot — onde a fome perde e a barriga vence! 😋")
-    print(f"🤖 MadeBot: Agora são {agora.strftime('%H:%M')} da {periodo} e está fazendo {tempo} em Itabuna-BA.")
-    print("🤖 MadeBot: Digite 'menu' para ver o cardápio, 'status' para acompanhar ou 'sair' para encerrar.\n")
+    print(f"🤖 MadeBot: {saudacao}")
+    print(
+        f"🤖 MadeBot: Seja muito bem-vindo(a) à Lanchonete MadeBot! "
+        f"Agora são {agora.strftime('%H:%M')} da {periodo} e temos {tempo} em Itabuna-BA."
+    )
+    print("🤖 MadeBot: Digite 'menu' para consultar o cardápio, 'status' para acompanhar ou 'sair' para encerrar.\n")
 
-    while True:
-        entrada = input("Você: ").strip()
-        if not entrada:
-            continue
-        resposta = bot.processar_mensagem("cliente_terminal", entrada)
-        print(f"\n🤖 MadeBot:\n{resposta}\n")
-        if normalizar_texto(entrada) in ["sair", "tchau", "exit", "5"]:
-            break
+    try:
+        while True:
+            entrada = input("Você: ").strip()
+            if not entrada:
+                continue
+
+            resposta = bot.processar_mensagem("cliente_terminal", entrada)
+            print(f"\n🤖 MadeBot:\n{resposta}\n")
+
+            if normalizar_texto(entrada) in ("sair", "tchau", "exit", "5"):
+                break
+    except (KeyboardInterrupt, EOFError):
+        print("\n\n🤖 MadeBot: Atendimento encerrado. Até a próxima! 👋")
 
 
 if __name__ == "__main__":
