@@ -1,0 +1,3 @@
+# MadeBot - sem dependencias externas
+# Usa apenas bibliotecas que ja vem dentro do Python 3:
+# json, re, unicodedata, urllib.request, datetime.
