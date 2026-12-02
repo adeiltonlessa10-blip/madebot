@@ -1,7 +1,9 @@
 # ==============================================================================
-# PROJETO: MadeBot - Motor Conversacional de Delivery e Atendimento (Itabuna/BA)
-# NÍVEL: Pleno (Arquitetura em Camadas, PostgreSQL Cloud, WhatsApp API & Clean Code)
+# PROJETO: MadBot - Motor Conversacional de Delivery e Atendimento (Itabuna/BA)
+# NÍVEL: Pleno (Arquitetura em Camadas, PostgreSQL Cloud, ViaCEP & WhatsApp API)
 # ==============================================================================
+
+from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -23,16 +25,17 @@ logging.basicConfig(
     level=logging.WARNING,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-logger = logging.getLogger("MadeBot")
+logger = logging.getLogger("MadBot")
 
 
 # ==============================================================================
 # CAMADA 1: MODELOS DE DOMÍNIO, CATÁLOGO E REGRAS DE NEGÓCIO
 # ==============================================================================
 class EstadoConversa(str, Enum):
-    """Define todos os estados possíveis da máquina de estados do MadeBot."""
+    """Define todos os estados possíveis da máquina de estados do MadBot."""
     MENU = "MENU"
     AGUARDANDO_DADOS_CADASTRO = "AGUARDANDO_DADOS_CADASTRO"
+    AGUARDANDO_NUMERO_ANOTACAO_ENDERECO = "AGUARDANDO_NUMERO_ANOTACAO_ENDERECO"
     AGUARDANDO_ACAO_POS_CADASTRO = "AGUARDANDO_ACAO_POS_CADASTRO"
     AGUARDANDO_EDICAO_CADASTRO = "AGUARDANDO_EDICAO_CADASTRO"
     AGUARDANDO_CONFIRMACAO_REMOCAO_CADASTRO = "AGUARDANDO_CONFIRMACAO_REMOCAO_CADASTRO"
@@ -81,9 +84,35 @@ class ClienteCadastro:
     cpf: str
     apelido: str
     data_nascimento: str  # Formato DD/MM/AAAA
+    cep: str = ""
+    logradouro: str = ""
+    bairro: str = ""
+    numero_casa: str = ""
+    anotacao_entrega: str = ""
     telefone_whatsapp: Optional[str] = None
     criado_em: Optional[str] = None
     atualizado_em: Optional[str] = None
+
+    def formatar_endereco_completo(self) -> str:
+        """Monta o endereço completo formatado para entrega e comprovantes."""
+        partes: list[str] = []
+        if self.logradouro:
+            num_txt = f", Nº {self.numero_casa}" if self.numero_casa else ""
+            partes.append(f"{self.logradouro}{num_txt}")
+        elif self.numero_casa:
+            partes.append(f"Nº {self.numero_casa}")
+
+        if self.bairro:
+            partes.append(f"Bairro {self.bairro}")
+
+        if self.cep:
+            partes.append(f"CEP {formatar_cep(self.cep)}")
+
+        partes.append("Itabuna-BA")
+        base = " — ".join(partes)
+        if self.anotacao_entrega:
+            return f"{base} (Obs. entrega: {self.anotacao_entrega})"
+        return base
 
 
 @dataclass
@@ -98,6 +127,7 @@ class PedidoFinalizado:
     entregador: str
     veiculo: str
     placa: str
+    endereco_entrega: str = ""
     itens: list[ItemCarrinho] = field(default_factory=list)
     criado_em: Optional[str] = None
 
@@ -113,6 +143,7 @@ class SessaoCliente:
     fila_pendencias: list[ItemExtraido] = field(default_factory=list)
     itens_pendentes_18: list[ItemExtraido] = field(default_factory=list)
     bairro: Optional[str] = None
+    endereco_entrega: Optional[str] = None
     frete_base: float = 0.0
     cpf: Optional[str] = None
     maior_18_validado: bool = False
@@ -137,6 +168,7 @@ class SessaoCliente:
         self.cpf = None
         self.maior_18_validado = False
         self.ultimo_pedido_finalizado = None
+        self.endereco_entrega = None
 
 
 # --- REGISTRO DO CATÁLOGO E TABELAS OPERACIONAIS ---
@@ -240,23 +272,98 @@ registrar_produto(
 # Constantes de Negócio, Pagamento, Restrição +18 e Logística (Itabuna/BA)
 VALOR_MINIMO_PROMO: float = 170.00
 PERCENTUAL_DESCONTO_PROMO: float = 0.05  # 5% de desconto
-FRETE_PADRAO_OUTROS_BAIRROS: float = 12.00
+FRETE_BAIRRO_GRATIS: str = "jorge amado"
+FRETE_TAXA_FIXA_DEMAIS_BAIRROS: float = 12.00
 
 LIMITE_BEBIDA_ALCOOLICA_POR_CPF: int = 2
 LIMITE_CREDITO_2X: float = 80.00
 LIMITE_CREDITO_3X: float = 140.00
-CHAVE_PIX_LANCHONETE: str = "pix@lanchonetemadebot.com.br"
+CHAVE_PIX_LANCHONETE: str = "pix@lanchonetemadbot.com.br"
 
-FRETES_ITABUNA: dict[str, tuple[str, float]] = {
+# Todos os bairros oficiais e populares de Itabuna-BA:
+# Regra: APENAS Jorge Amado possui frete grátis (R$ 0,00); todos os outros = R$ 12,00.
+BAIRROS_ITABUNA: dict[str, tuple[str, float]] = {
     "jorge amado": ("Jorge Amado", 0.00),
-    "centro": ("Centro", 5.00),
-    "sao caetano": ("São Caetano", 6.00),
-    "conceicao": ("Conceição", 6.00),
-    "lomar": ("Lomar", 7.00),
-    "california": ("Califórnia", 7.00),
-    "santo antonio": ("Santo Antônio", 8.00),
-    "pedro jeronimo": ("Pedro Jerônimo", 10.00),
-    "ferrao": ("Ferrão", 10.00),
+    "alto maron": ("Alto Maron", 12.00),
+    "antique": ("Antique", 12.00),
+    "banco raso": ("Banco Raso", 12.00),
+    "bananeira": ("Bananeira", 12.00),
+    "bnh": ("BNH", 12.00),
+    "california": ("Califórnia", 12.00),
+    "carlos silva": ("Carlos Silva", 12.00),
+    "castalia": ("Castália", 12.00),
+    "centro": ("Centro", 12.00),
+    "centro comercial": ("Centro Comercial", 12.00),
+    "conceicao": ("Conceição", 12.00),
+    "corbiniano freire": ("Corbiniano Freire", 12.00),
+    "daniel gomes": ("Daniel Gomes", 12.00),
+    "fatima": ("Fátima", 12.00),
+    "ferradas": ("Ferradas", 12.00),
+    "ferrao": ("Ferrão", 12.00),
+    "fonseca": ("Fonseca", 12.00),
+    "goes calmon": ("Góes Calmon", 12.00),
+    "henriqueta prates": ("Henriqueta Prates", 12.00),
+    "hidroeletrica": ("Hidroelétrica", 12.00),
+    "itabunao": ("Itabunão", 12.00),
+    "jacana": ("Jaçanã", 12.00),
+    "jardim america": ("Jardim América", 12.00),
+    "jardim cordier": ("Jardim Cordier", 12.00),
+    "jardim grapiuna": ("Jardim Grapiúna", 12.00),
+    "jardim itabuna": ("Jardim Itabuna", 12.00),
+    "jardim primavera": ("Jardim Primavera", 12.00),
+    "jardim vitoria": ("Jardim Vitória", 12.00),
+    "joao soares": ("João Soares", 12.00),
+    "lomanto": ("Lomanto", 12.00),
+    "lomar": ("Lomar", 12.00),
+    "loteamento bahia": ("Loteamento Bahia", 12.00),
+    "loteamento gegeu rocha": ("Loteamento Gegeu Rocha", 12.00),
+    "loteamento itamaraca": ("Loteamento Itamaracá", 12.00),
+    "loteamento morumbi": ("Loteamento Morumbi", 12.00),
+    "loteamento niteroi": ("Loteamento Niterói", 12.00),
+    "loteamento paraiso": ("Loteamento Paraíso", 12.00),
+    "loteamento santa clara": ("Loteamento Santa Clara", 12.00),
+    "loteamento sao jose": ("Loteamento São José", 12.00),
+    "loteamento sinval palmeira": ("Loteamento Sinval Palmeira", 12.00),
+    "mangabinha": ("Mangabinha", 12.00),
+    "maria matos": ("Maria Matos", 12.00),
+    "maria pinheiro": ("Maria Pinheiro", 12.00),
+    "monte cristo": ("Monte Cristo", 12.00),
+    "mutirao": ("Mutirão", 12.00),
+    "nossa senhora das gracas": ("Nossa Senhora das Graças", 12.00),
+    "nova california": ("Nova Califórnia", 12.00),
+    "nova esperanca": ("Nova Esperança", 12.00),
+    "nova ferradas": ("Nova Ferradas", 12.00),
+    "nova itabuna": ("Nova Itabuna", 12.00),
+    "novo horizonte": ("Novo Horizonte", 12.00),
+    "novo jacana": ("Novo Jaçanã", 12.00),
+    "novo lomanto": ("Novo Lomanto", 12.00),
+    "novo sao caetano": ("Novo São Caetano", 12.00),
+    "odilon": ("Odilon", 12.00),
+    "parque boa vista": ("Parque Boa Vista", 12.00),
+    "parque santa clara": ("Parque Santa Clara", 12.00),
+    "parque verde": ("Parque Verde", 12.00),
+    "pedro jeronimo": ("Pedro Jerônimo", 12.00),
+    "pontalzinho": ("Pontalzinho", 12.00),
+    "primavera": ("Primavera", 12.00),
+    "roca do povo": ("Roça do Povo", 12.00),
+    "santa catarina": ("Santa Catarina", 12.00),
+    "santa clara": ("Santa Clara", 12.00),
+    "santa ines": ("Santa Inês", 12.00),
+    "santo antonio": ("Santo Antônio", 12.00),
+    "sao caetano": ("São Caetano", 12.00),
+    "sao judas tadeu": ("São Judas Tadeu", 12.00),
+    "sao lourenco": ("São Lourenço", 12.00),
+    "sao pedro": ("São Pedro", 12.00),
+    "sao roque": ("São Roque", 12.00),
+    "sarinha alcantara": ("Sarinha Alcântara", 12.00),
+    "sinval palmeira": ("Sinval Palmeira", 12.00),
+    "tocaia": ("Tocaia", 12.00),
+    "urbis iv": ("Urbis IV", 12.00),
+    "vila analia": ("Vila Anália", 12.00),
+    "vila das dores": ("Vila das Dores", 12.00),
+    "vila zara": ("Vila Zara", 12.00),
+    "zildolandia": ("Zildolândia", 12.00),
+    "zizo": ("Zizo", 12.00),
 }
 
 ATENDENTES: dict[str, str] = {
@@ -273,7 +380,7 @@ PLACAS_FICTICIAS: dict[str, list[str]] = {
 
 
 # ==============================================================================
-# CAMADA 2: UTILITÁRIOS DE TEXTO, VALIDAÇÃO, CADASTRO E PARSER DE PEDIDOS
+# CAMADA 2: UTILITÁRIOS DE TEXTO, VALIDAÇÃO, CEP, CADASTRO E PARSER DE PEDIDOS
 # ==============================================================================
 def normalizar_texto(texto: str) -> str:
     """Converte para minúsculas, remove espaços excedentes e elimina acentos."""
@@ -287,6 +394,14 @@ def formatar_cpf(cpf_limpo: str) -> str:
     if len(digitos) != 11:
         return cpf_limpo
     return f"{digitos[:3]}.{digitos[3:6]}.{digitos[6:9]}-{digitos[9:]}"
+
+
+def formatar_cep(cep_limpo: str) -> str:
+    """Formata 8 dígitos numéricos no padrão 00000-000."""
+    digitos = re.sub(r"\D", "", cep_limpo)
+    if len(digitos) != 8:
+        return cep_limpo
+    return f"{digitos[:5]}-{digitos[5:]}"
 
 
 def validar_cpf(cpf: str) -> bool:
@@ -306,6 +421,57 @@ def validar_cpf(cpf: str) -> bool:
             return False
 
     return True
+
+
+def validar_cep(cep: str) -> bool:
+    """Valida se o CEP possui exatamente 8 dígitos numéricos."""
+    cep_limpo = re.sub(r"\D", "", cep)
+    return len(cep_limpo) == 8 and cep_limpo != "00000000"
+
+
+def consultar_cep_localizacao(cep: str) -> dict[str, str]:
+    """
+    Consulta a localização exata pelo CEP via API ViaCEP com fallback resiliente
+    para Itabuna-BA (faixa 45600-000 a 45613-999).
+    """
+    cep_limpo = re.sub(r"\D", "", cep)
+    url = f"https://viacep.com.br/ws/{cep_limpo}/json/"
+    req = urllib.request.Request(url, headers={"User-Agent": "MadBot/4.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=4) as resposta:
+            dados = json.loads(resposta.read().decode("utf-8"))
+            if not dados.get("erro"):
+                logradouro = (dados.get("logradouro") or "").strip()
+                bairro_api = (dados.get("bairro") or "").strip()
+                cidade = (dados.get("localidade") or "Itabuna").strip()
+                uf = (dados.get("uf") or "BA").strip()
+
+                if bairro_api:
+                    _, bairro_fmt = calcular_frete(bairro_api)
+                else:
+                    bairro_fmt = "Centro"
+
+                return {
+                    "cep": cep_limpo,
+                    "logradouro": logradouro or f"Área atendida CEP {formatar_cep(cep_limpo)}",
+                    "bairro": bairro_fmt,
+                    "cidade": cidade,
+                    "uf": uf,
+                    "origem": "ViaCEP",
+                }
+    except (urllib.error.URLError, json.JSONDecodeError, KeyError, TimeoutError) as erro:
+        logger.warning("Fallback local ao consultar CEP %s: %s", cep_limpo, erro)
+
+    # Fallback local inteligente para faixa de CEP de Itabuna-BA
+    bairro_fallback = "Jorge Amado" if cep_limpo in ("45611000", "45611010", "45611020") else "Centro"
+    return {
+        "cep": cep_limpo,
+        "logradouro": f"Logradouro CEP {formatar_cep(cep_limpo)}",
+        "bairro": bairro_fallback,
+        "cidade": "Itabuna",
+        "uf": "BA",
+        "origem": "Local",
+    }
 
 
 def validar_data_nascimento(data_str: str) -> tuple[bool, str, int]:
@@ -335,10 +501,10 @@ def validar_data_nascimento(data_str: str) -> tuple[bool, str, int]:
 
 def parse_cadastro_linha_unica(
     texto: str,
-) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
     """
-    Extrai [apelido, cpf_limpo, data_nascimento, mensagem_erro] de uma única linha.
-    Exemplo aceito: 'João Silva 123.456.789-01 15/05/1995' ou '15/05/1995 12345678901 Maria'.
+    Extrai [apelido, cpf_limpo, data_nascimento, cep_limpo, mensagem_erro] de uma linha.
+    Exemplo aceito: 'João Silva 12345678901 15/05/1995 45600-080'.
     """
     bruto = texto.strip()
 
@@ -346,6 +512,7 @@ def parse_cadastro_linha_unica(
     match_data = re.search(r"\b(\d{2}[/\-.]\d{2}[/\-.]\d{4})\b", bruto)
     if not match_data:
         return (
+            None,
             None,
             None,
             None,
@@ -358,15 +525,17 @@ def parse_cadastro_linha_unica(
             None,
             None,
             None,
+            None,
             "❌ Data de nascimento inválida! Informe uma data real no formato `DD/MM/AAAA`.",
         )
 
     sem_data = bruto[: match_data.start()] + " " + bruto[match_data.end() :]
 
-    # 2. Extrai CPF (com ou sem máscara)
-    match_cpf = re.search(r"\b(\d{3}\.?\d{3}\.?\d{3}-?\d{2})\b", sem_data)
+    # 2. Extrai CPF (11 dígitos com ou sem máscara)
+    match_cpf = re.search(r"(?<!\d)(\d{3}\.?\d{3}\.?\d{3}-?\d{2})(?!\d)", sem_data)
     if not match_cpf:
         return (
+            None,
             None,
             None,
             None,
@@ -379,13 +548,37 @@ def parse_cadastro_linha_unica(
             None,
             None,
             None,
+            None,
             "❌ O CPF informado é inválido! Verifique os 11 dígitos e tente novamente.",
         )
 
     sem_cpf = sem_data[: match_cpf.start()] + " " + sem_data[match_cpf.end() :]
 
-    # 3. O texto restante é como a pessoa quer ser chamada
-    apelido = re.sub(r"[,;|/\-]+", " ", sem_cpf)
+    # 3. Extrai CEP (8 dígitos com ou sem hífen, ex: 45600-080 ou 45600080)
+    match_cep = re.search(r"(?<!\d)(\d{5}-?\d{3})(?!\d)", sem_cpf)
+    if not match_cep:
+        return (
+            None,
+            None,
+            None,
+            None,
+            "❌ Não encontrei o *CEP* (8 dígitos) na linha (ex: `45600-080`).",
+        )
+
+    cep_limpo = re.sub(r"\D", "", match_cep.group(1))
+    if not validar_cep(cep_limpo):
+        return (
+            None,
+            None,
+            None,
+            None,
+            "❌ O CEP informado é inválido! Digite um CEP válido com 8 números (ex: `45600-080`).",
+        )
+
+    sem_cep = sem_cpf[: match_cep.start()] + " " + sem_cpf[match_cep.end() :]
+
+    # 4. O texto restante é como a pessoa quer ser chamada
+    apelido = re.sub(r"[,;|/\-]+", " ", sem_cep)
     apelido = re.sub(r"\s+", " ", apelido).strip()
 
     if len(apelido) < 2 or not re.search(r"[A-Za-zÀ-ÖØ-öø-ÿ]", apelido):
@@ -393,10 +586,11 @@ def parse_cadastro_linha_unica(
             None,
             None,
             None,
+            None,
             "❌ Informe também *como deseja ser chamado(a)* na mesma linha (mínimo 2 letras).",
         )
 
-    return apelido.title(), cpf_limpo, data_fmt, None
+    return apelido.title(), cpf_limpo, data_fmt, cep_limpo, None
 
 
 def calcular_max_parcelas_credito(valor_total: float) -> int:
@@ -412,7 +606,7 @@ def gerar_bloco_qrcode_pix(id_pedido: str, valor_total: float) -> str:
     """Gera representação visual de QR Code Pix e payload Copia e Cola EMVCo."""
     txid = re.sub(r"[^A-Za-z0-9]", "", id_pedido) or "PEDIDO"
     valor_fmt = f"{valor_total:.2f}"
-    nome_loja = "LANCHONETE MADEBOT"
+    nome_loja = "LANCHONETE MADBOT"
     cidade_loja = "ITABUNA"
 
     campo_gui = "0014BR.GOV.BCB.PIX"
@@ -459,22 +653,22 @@ def gerar_bloco_qrcode_pix(id_pedido: str, valor_total: float) -> str:
 
 
 def pegar_saudacao() -> tuple[str, str, str]:
-    """Retorna saudação adaptada ao horário local."""
+    """Retorna a saudação oficial da lanchonete virtual Madbot conforme o horário local."""
     hora_atual = datetime.now().hour
     if 5 <= hora_atual < 12:
         return (
-            "Bom dia, meu povo! Que seja uma manhã muito produtiva e agradável. ☀️☕",
+            "Bom dia! seja bem-vindo a lanchonete virtual Madbot! obrigado pela preferencia.",
             "manhã",
             "☀️",
         )
     if 12 <= hora_atual < 18:
         return (
-            "Boa tarde, meu povo! Desejo a todos uma excelente e proveitosa tarde. 🌤️",
+            "Boa tarde! seja bem-vindo a lanchonete virtual Madbot! obrigado pela preferencia.",
             "tarde",
             "🌤️",
         )
     return (
-        "Boa noite, meu povo! Que seja uma noite tranquila e acolhedora. 🌙✨",
+        "Boa noite! seja bem-vindo a lanchonete virtual Madbot! obrigado pela preferencia.",
         "noite",
         "🌙",
     )
@@ -483,7 +677,7 @@ def pegar_saudacao() -> tuple[str, str, str]:
 def pegar_tempo_itabuna() -> str:
     """Consulta a condição climática atual de Itabuna-BA com fallback resiliente."""
     url = "https://wttr.in/Itabuna?format=j1"
-    req = urllib.request.Request(url, headers={"User-Agent": "MadeBot/3.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "MadBot/4.0"})
     try:
         with urllib.request.urlopen(req, timeout=4) as resposta:
             dados = json.loads(resposta.read().decode("utf-8"))
@@ -493,16 +687,26 @@ def pegar_tempo_itabuna() -> str:
             return f"{temp}°C ({desc})"
     except (urllib.error.URLError, json.JSONDecodeError, KeyError, TimeoutError) as erro:
         logger.warning("Falha ao consultar clima externo: %s", erro)
-        return "clima agradável típico de Itabuna"
+        return "26°C (Parcialmente nublado)"
 
 
 def calcular_frete(bairro_digitado: str) -> tuple[float, str]:
-    """Busca a taxa de entrega para o bairro informado."""
+    """
+    Calcula a taxa de entrega para qualquer bairro de Itabuna-BA:
+    - ÚNICO bairro com frete grátis: Jorge Amado (R$ 0,00)
+    - Todos os demais bairros de Itabuna-BA: taxa fixa de R$ 12,00
+    """
     bairro_norm = normalizar_texto(bairro_digitado)
-    for chave, (nome_oficial, valor) in FRETES_ITABUNA.items():
+    if not bairro_norm:
+        return FRETE_TAXA_FIXA_DEMAIS_BAIRROS, "Itabuna"
+
+    # Ordena chaves da maior para a menor para evitar captura parcial (ex: 'novo sao caetano' antes de 'sao caetano')
+    for chave in sorted(BAIRROS_ITABUNA.keys(), key=len, reverse=True):
         if chave in bairro_norm:
+            nome_oficial, valor = BAIRROS_ITABUNA[chave]
             return valor, nome_oficial
-    return FRETE_PADRAO_OUTROS_BAIRROS, bairro_digitado.strip().title()
+
+    return FRETE_TAXA_FIXA_DEMAIS_BAIRROS, bairro_digitado.strip().title()
 
 
 def _separar_item_e_observacao(segmento_original: str) -> tuple[str, str]:
@@ -559,26 +763,36 @@ def extrair_itens_com_obs(texto_original: str) -> list[ItemExtraido]:
 # ==============================================================================
 # CAMADA 3: REPOSITÓRIO DE PERSISTÊNCIA EM NUVEM (POSTGRESQL)
 # ==============================================================================
+# Defina aqui a URL do seu PostgreSQL em Nuvem (Neon, Supabase, Render, Railway, AWS RDS)
+# ou exporte a variável de ambiente DATABASE_URL / POSTGRES_CLOUD_URL:
+POSTGRES_CLOUD_URL: str = (
+    os.getenv("DATABASE_URL")
+    or os.getenv("POSTGRES_CLOUD_URL")
+    or "postgresql://madbot_user:madbot_pass@seu-host-nuvem.neon.tech:5432/madbot_db?sslmode=require"
+).strip()
+
+
 class RepositorioPostgres:
     """
-    Repositório transacional para PostgreSQL em Nuvem (Neon, Supabase, AWS RDS, Cloud SQL).
-    Usa 'DATABASE_URL' (ex: postgresql://user:pass@host:5432/dbname?sslmode=require).
-    Caso 'DATABASE_URL' não esteja definida ou o driver não esteja instalado no ambiente
-    local, opera automaticamente com armazenamento espelho em memória sem interromper o bot.
+    Repositório transacional para PostgreSQL em Nuvem.
+    Cria e migra automaticamente as tabelas 'clientes' e 'pedidos' na nuvem.
+    Se a URL placeholder ainda não tiver sido substituída por credenciais reais,
+    opera de forma transparente em memória local sem interromper o atendimento.
     """
 
     def __init__(self, database_url: Optional[str] = None) -> None:
-        self.database_url = database_url or os.getenv("DATABASE_URL", "").strip()
+        self.database_url = (database_url or POSTGRES_CLOUD_URL).strip()
         self._driver_nome: Optional[str] = None
         self._driver_mod: Any = None
         self.conectado_nuvem: bool = False
 
-        # Armazenamento espelho em memória (fallback local quando sem DATABASE_URL)
+        # Armazenamento espelho em memória (fallback automático)
         self._mem_clientes: dict[str, ClienteCadastro] = {}
         self._mem_pedidos: list[dict[str, Any]] = []
 
         self._detectar_driver()
-        if self.database_url and self._driver_mod:
+        url_eh_placeholder = "seu-host-nuvem.neon.tech" in self.database_url
+        if self.database_url and not url_eh_placeholder and self._driver_mod:
             try:
                 self._inicializar_schema()
                 self.conectado_nuvem = True
@@ -607,23 +821,35 @@ class RepositorioPostgres:
     def _conectar(self) -> Any:
         """Abre conexão segura com SSL para PostgreSQL em nuvem."""
         if not self._driver_mod or not self.database_url:
-            raise RuntimeError("Driver PostgreSQL ou DATABASE_URL indisponível.")
-        if self._driver_nome == "psycopg":
-            return self._driver_mod.connect(self.database_url, sslmode="require")
+            raise RuntimeError("Driver PostgreSQL ou URL de nuvem indisponível.")
+        if "sslmode=" in self.database_url:
+            return self._driver_mod.connect(self.database_url)
         return self._driver_mod.connect(self.database_url, sslmode="require")
 
     def _inicializar_schema(self) -> None:
-        """Cria automaticamente as tabelas 'clientes' e 'pedidos' no PostgreSQL Cloud."""
+        """Cria e atualiza automaticamente as tabelas 'clientes' e 'pedidos' no PostgreSQL Cloud."""
         ddl_clientes = """
         CREATE TABLE IF NOT EXISTS clientes (
             cpf VARCHAR(11) PRIMARY KEY,
             apelido VARCHAR(100) NOT NULL,
             data_nascimento VARCHAR(10) NOT NULL,
+            cep VARCHAR(8) DEFAULT '',
+            logradouro VARCHAR(180) DEFAULT '',
+            bairro VARCHAR(100) DEFAULT '',
+            numero_casa VARCHAR(30) DEFAULT '',
+            anotacao_entrega VARCHAR(255) DEFAULT '',
             telefone_whatsapp VARCHAR(30),
             criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         """
+        alter_clientes = [
+            "ALTER TABLE clientes ADD COLUMN IF NOT EXISTS cep VARCHAR(8) DEFAULT '';",
+            "ALTER TABLE clientes ADD COLUMN IF NOT EXISTS logradouro VARCHAR(180) DEFAULT '';",
+            "ALTER TABLE clientes ADD COLUMN IF NOT EXISTS bairro VARCHAR(100) DEFAULT '';",
+            "ALTER TABLE clientes ADD COLUMN IF NOT EXISTS numero_casa VARCHAR(30) DEFAULT '';",
+            "ALTER TABLE clientes ADD COLUMN IF NOT EXISTS anotacao_entrega VARCHAR(255) DEFAULT '';",
+        ]
         ddl_pedidos = """
         CREATE TABLE IF NOT EXISTS pedidos (
             id SERIAL PRIMARY KEY,
@@ -634,6 +860,7 @@ class RepositorioPostgres:
             subtotal NUMERIC(10, 2) NOT NULL,
             desconto NUMERIC(10, 2) NOT NULL,
             bairro VARCHAR(80) NOT NULL,
+            endereco_entrega TEXT DEFAULT '',
             frete NUMERIC(10, 2) NOT NULL,
             total NUMERIC(10, 2) NOT NULL,
             forma_pagamento VARCHAR(50) NOT NULL,
@@ -644,13 +871,20 @@ class RepositorioPostgres:
             criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         """
+        alter_pedidos = [
+            "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS endereco_entrega TEXT DEFAULT '';",
+        ]
         ddl_idx = "CREATE INDEX IF NOT EXISTS idx_pedidos_cpf_criado ON pedidos (cpf, id DESC);"
 
         conn = self._conectar()
         try:
             with conn.cursor() as cur:
                 cur.execute(ddl_clientes)
+                for stmt in alter_clientes:
+                    cur.execute(stmt)
                 cur.execute(ddl_pedidos)
+                for stmt in alter_pedidos:
+                    cur.execute(stmt)
                 cur.execute(ddl_idx)
             conn.commit()
         except Exception:
@@ -666,7 +900,10 @@ class RepositorioPostgres:
             return self._mem_clientes.get(cpf_limpo)
 
         sql = """
-        SELECT cpf, apelido, data_nascimento, telefone_whatsapp,
+        SELECT cpf, apelido, data_nascimento,
+               COALESCE(cep, ''), COALESCE(logradouro, ''), COALESCE(bairro, ''),
+               COALESCE(numero_casa, ''), COALESCE(anotacao_entrega, ''),
+               telefone_whatsapp,
                TO_CHAR(criado_em, 'DD/MM/YYYY HH24:MI'),
                TO_CHAR(atualizado_em, 'DD/MM/YYYY HH24:MI')
         FROM clientes
@@ -683,9 +920,14 @@ class RepositorioPostgres:
                     cpf=row[0],
                     apelido=row[1],
                     data_nascimento=row[2],
-                    telefone_whatsapp=row[3],
-                    criado_em=row[4],
-                    atualizado_em=row[5],
+                    cep=row[3],
+                    logradouro=row[4],
+                    bairro=row[5],
+                    numero_casa=row[6],
+                    anotacao_entrega=row[7],
+                    telefone_whatsapp=row[8],
+                    criado_em=row[9],
+                    atualizado_em=row[10],
                 )
         finally:
             conn.close()
@@ -695,9 +937,15 @@ class RepositorioPostgres:
         cpf: str,
         apelido: str,
         data_nascimento: str,
+        cep: str = "",
+        logradouro: str = "",
+        bairro: str = "",
+        numero_casa: str = "",
+        anotacao_entrega: str = "",
         telefone_whatsapp: Optional[str] = None,
     ) -> ClienteCadastro:
         cpf_limpo = re.sub(r"\D", "", cpf)
+        cep_limpo = re.sub(r"\D", "", cep)
         agora_fmt = datetime.now().strftime("%d/%m/%Y %H:%M")
 
         if not self.conectado_nuvem:
@@ -706,6 +954,11 @@ class RepositorioPostgres:
                 cpf=cpf_limpo,
                 apelido=apelido,
                 data_nascimento=data_nascimento,
+                cep=cep_limpo or (existente.cep if existente else ""),
+                logradouro=logradouro or (existente.logradouro if existente else ""),
+                bairro=bairro or (existente.bairro if existente else ""),
+                numero_casa=numero_casa if numero_casa != "" else (existente.numero_casa if existente else ""),
+                anotacao_entrega=anotacao_entrega if anotacao_entrega != "" else (existente.anotacao_entrega if existente else ""),
                 telefone_whatsapp=telefone_whatsapp or (existente.telefone_whatsapp if existente else None),
                 criado_em=existente.criado_em if existente else agora_fmt,
                 atualizado_em=agora_fmt,
@@ -714,30 +967,62 @@ class RepositorioPostgres:
             return cliente
 
         sql = """
-        INSERT INTO clientes (cpf, apelido, data_nascimento, telefone_whatsapp, criado_em, atualizado_em)
-        VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+        INSERT INTO clientes (
+            cpf, apelido, data_nascimento, cep, logradouro, bairro,
+            numero_casa, anotacao_entrega, telefone_whatsapp, criado_em, atualizado_em
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
         ON CONFLICT (cpf) DO UPDATE SET
             apelido = EXCLUDED.apelido,
             data_nascimento = EXCLUDED.data_nascimento,
+            cep = COALESCE(NULLIF(EXCLUDED.cep, ''), clientes.cep),
+            logradouro = COALESCE(NULLIF(EXCLUDED.logradouro, ''), clientes.logradouro),
+            bairro = COALESCE(NULLIF(EXCLUDED.bairro, ''), clientes.bairro),
+            numero_casa = COALESCE(NULLIF(EXCLUDED.numero_casa, ''), clientes.numero_casa),
+            anotacao_entrega = CASE
+                WHEN EXCLUDED.anotacao_entrega <> '' THEN EXCLUDED.anotacao_entrega
+                ELSE clientes.anotacao_entrega
+            END,
             telefone_whatsapp = COALESCE(EXCLUDED.telefone_whatsapp, clientes.telefone_whatsapp),
             atualizado_em = CURRENT_TIMESTAMP
-        RETURNING cpf, apelido, data_nascimento, telefone_whatsapp,
+        RETURNING cpf, apelido, data_nascimento,
+                  COALESCE(cep, ''), COALESCE(logradouro, ''), COALESCE(bairro, ''),
+                  COALESCE(numero_casa, ''), COALESCE(anotacao_entrega, ''),
+                  telefone_whatsapp,
                   TO_CHAR(criado_em, 'DD/MM/YYYY HH24:MI'),
                   TO_CHAR(atualizado_em, 'DD/MM/YYYY HH24:MI');
         """
         conn = self._conectar()
         try:
             with conn.cursor() as cur:
-                cur.execute(sql, (cpf_limpo, apelido, data_nascimento, telefone_whatsapp))
+                cur.execute(
+                    sql,
+                    (
+                        cpf_limpo,
+                        apelido,
+                        data_nascimento,
+                        cep_limpo,
+                        logradouro,
+                        bairro,
+                        numero_casa,
+                        anotacao_entrega,
+                        telefone_whatsapp,
+                    ),
+                )
                 row = cur.fetchone()
             conn.commit()
             return ClienteCadastro(
                 cpf=row[0],
                 apelido=row[1],
                 data_nascimento=row[2],
-                telefone_whatsapp=row[3],
-                criado_em=row[4],
-                atualizado_em=row[5],
+                cep=row[3],
+                logradouro=row[4],
+                bairro=row[5],
+                numero_casa=row[6],
+                anotacao_entrega=row[7],
+                telefone_whatsapp=row[8],
+                criado_em=row[9],
+                atualizado_em=row[10],
             )
         except Exception:
             conn.rollback()
@@ -783,10 +1068,10 @@ class RepositorioPostgres:
         sql = """
         INSERT INTO pedidos (
             id_pedido, usuario_id, cpf, itens_json, subtotal, desconto,
-            bairro, frete, total, forma_pagamento, parcelas,
+            bairro, endereco_entrega, frete, total, forma_pagamento, parcelas,
             entregador, veiculo, placa, criado_em
         )
-        VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+        VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
         """
         conn = self._conectar()
         try:
@@ -801,6 +1086,7 @@ class RepositorioPostgres:
                         pedido["subtotal"],
                         pedido["desconto"],
                         pedido["bairro"],
+                        pedido.get("endereco_entrega", ""),
                         pedido["frete"],
                         pedido["total"],
                         pedido["forma_pagamento"],
@@ -814,7 +1100,11 @@ class RepositorioPostgres:
             return True
         except Exception as erro:
             conn.rollback()
-            logger.exception("Erro ao salvar pedido no PostgreSQL Cloud: %s", erro)
+            logger.exception("Erro ao salvar pedido no PostgreSQL Cloud (salvando espelho local): %s", erro)
+            registro = dict(pedido)
+            registro["cpf"] = cpf_limpo
+            registro["criado_em"] = datetime.now().strftime("%d/%m/%Y %H:%M")
+            self._mem_pedidos.append(registro)
             return False
         finally:
             conn.close()
@@ -843,6 +1133,7 @@ class RepositorioPostgres:
                         entregador=reg["entregador"],
                         veiculo=reg["veiculo"],
                         placa=reg["placa"],
+                        endereco_entrega=reg.get("endereco_entrega", ""),
                         itens=itens_obj,
                         criado_em=reg.get("criado_em"),
                     )
@@ -850,7 +1141,7 @@ class RepositorioPostgres:
 
         sql = """
         SELECT id_pedido, total, bairro, desconto, forma_pagamento, parcelas,
-               entregador, veiculo, placa, itens_json,
+               entregador, veiculo, placa, COALESCE(endereco_entrega, ''), itens_json,
                TO_CHAR(criado_em, 'DD/MM/YYYY HH24:MI')
         FROM pedidos
         WHERE cpf = %s
@@ -864,7 +1155,7 @@ class RepositorioPostgres:
                 row = cur.fetchone()
                 if not row:
                     return None
-                itens_raw = row[9] if isinstance(row[9], list) else json.loads(row[9])
+                itens_raw = row[10] if isinstance(row[10], list) else json.loads(row[10])
                 itens_obj = [
                     ItemCarrinho(chave=i["codigo"], qtd=int(i["qtd"]), obs=i.get("obs", ""))
                     for i in itens_raw
@@ -880,8 +1171,9 @@ class RepositorioPostgres:
                     entregador=row[6],
                     veiculo=row[7],
                     placa=row[8],
+                    endereco_entrega=row[9],
                     itens=itens_obj,
-                    criado_em=row[10],
+                    criado_em=row[11],
                 )
         finally:
             conn.close()
@@ -926,15 +1218,15 @@ class WhatsAppCloudAPI:
     """
     Cliente oficial para integração com a WhatsApp Cloud API (Meta).
     Configuração via variáveis de ambiente:
-      - WHATSAPP_TOKEN: Token de acesso permanente/temporário da Meta
-      - WHATSAPP_PHONE_NUMBER_ID: ID do número remetente no painel Meta Developers
-      - WHATSAPP_VERIFY_TOKEN: Token secreto para validação do Webhook
+      - WHATSAPP_TOKEN
+      - WHATSAPP_PHONE_NUMBER_ID
+      - WHATSAPP_VERIFY_TOKEN
     """
 
     def __init__(self) -> None:
         self.token = os.getenv("WHATSAPP_TOKEN", "").strip()
         self.phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip()
-        self.verify_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "madebot_verify_2026").strip()
+        self.verify_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "madbot_verify_2026").strip()
         self.api_version = os.getenv("WHATSAPP_API_VERSION", "v21.0").strip()
 
     @property
@@ -980,12 +1272,9 @@ class WhatsAppCloudAPI:
     def processar_webhook_payload(
         self,
         payload: dict[str, Any],
-        bot: "MadeBot",
+        bot: "MadBot",
     ) -> list[dict[str, str]]:
-        """
-        Processa o JSON recebido do Webhook do WhatsApp, aciona o MadeBot
-        usando o número WhatsApp (wa_id) como usuario_id e dispara a resposta.
-        """
+        """Processa o JSON recebido do Webhook do WhatsApp e responde ao cliente."""
         respostas_enviadas: list[dict[str, str]] = []
 
         for entry in payload.get("entry", []):
@@ -1016,13 +1305,11 @@ class WhatsAppCloudAPI:
 
 
 # ==============================================================================
-# CAMADA 5: MOTOR CONVERSACIONAL MADEBOT (MÁQUINA DE ESTADOS)
+# CAMADA 5: MOTOR CONVERSACIONAL MADBOT (MÁQUINA DE ESTADOS)
 # ==============================================================================
-class MadeBot:
+class MadBot:
     """
-    Orquestrador de atendimento e vendas com cadastro simples por CPF,
-    edição/remoção cadastral, histórico de compra anterior no PostgreSQL
-    e suporte nativo à API do WhatsApp.
+    Orquestrador de atendimento e vendas da Lanchonete Virtual MadBot.
     """
 
     def __init__(
@@ -1068,6 +1355,12 @@ class MadeBot:
 
         data_ok, _, idade = validar_data_nascimento(cliente.data_nascimento)
         sessao.maior_18_validado = bool(data_ok and idade >= 18)
+
+        if cliente.bairro:
+            frete, bairro_fmt = calcular_frete(cliente.bairro)
+            sessao.bairro = bairro_fmt
+            sessao.frete_base = frete
+            sessao.endereco_entrega = cliente.formatar_endereco_completo()
 
         ultimo_pedido = self.db.buscar_ultimo_pedido_por_cpf(cliente.cpf)
         if ultimo_pedido:
@@ -1213,10 +1506,7 @@ class MadeBot:
         ultimo_pedido: PedidoFinalizado,
         limpar_antes: bool,
     ) -> list[str]:
-        """
-        Carrega os itens da compra anterior no carrinho atual, respeitando as regras
-        de maioridade (+18) e limite de bebidas alcoólicas por CPF.
-        """
+        """Carrega os itens da compra anterior no carrinho atual."""
         if limpar_antes:
             sessao.limpar_carrinho()
 
@@ -1229,7 +1519,7 @@ class MadeBot:
             if produto.alcoolico:
                 if not sessao.maior_18_validado:
                     avisos.append(
-                        f"🚫 *{item_ant.qtd}x {produto.nome}* não foi carregado (restrito a maiores de 18 anos)."
+                        f"🚫 *{item_ant.qtd}x {produto.nome}* não foi carregado (restrito a +18)."
                     )
                     continue
                 saldo = self._consultar_saldo_alcool_disponivel(sessao)
@@ -1253,43 +1543,68 @@ class MadeBot:
     def _formatar_lista_categoria(self, categoria: str) -> str:
         linhas = [
             f"• {produto.nome}: *R$ {produto.preco:.2f}*"
-            + (
-                f" _(somente +18 | máx. {LIMITE_BEBIDA_ALCOOLICA_POR_CPF} un. por compra/CPF)_"
-                if produto.alcoolico
-                else ""
-            )
+            + (" _(somente +18)_" if produto.alcoolico else "")
             for produto in CARDAPIO.values()
             if produto.categoria == categoria
         ]
         return "\n".join(linhas)
 
-    def _texto_formas_pagamento_info(self) -> str:
+    def _texto_formas_pagamento_caixinhas(self, total: Optional[float] = None) -> str:
+        """Exibe as formas de pagamento enumeradas em caixinhas claras."""
+        if total is not None:
+            max_p = calcular_max_parcelas_credito(total)
+            if max_p == 1:
+                info_cred = f"1x de R$ {total:.2f} à vista"
+            elif max_p == 2:
+                info_cred = f"até 2x de R$ {total / 2:.2f} sem juros"
+            else:
+                info_cred = f"até 3x de R$ {total / 3:.2f} sem juros"
+        else:
+            info_cred = "até 3x sem juros conforme valor"
+
         return (
-            "*💳 FORMAS DE PAGAMENTO ACEITAS*\n"
-            "• *Pix:* À vista (com QR Code e Copia e Cola)\n"
-            "• *Cartão de Débito:* À vista (1x)\n"
-            "• *Cartão de Crédito:* Até R$ 80,00 (1x) | Acima de R$ 80,00 (até 2x sem juros) | "
-            "A partir de R$ 140,00 (até 3x sem juros)\n"
-            "• *Vales / Benefícios:* Ticket Alimentação, VR Alimentação e Alelo (1x)"
+            "*💳 FORMAS DE PAGAMENTO:*\n"
+            "[ 1 ] *Pix* _(À vista — QR Code na hora)_\n"
+            "[ 2 ] *Cartão de Débito* _(À vista - 1x)_\n"
+            f"[ 3 ] *Cartão de Crédito* _({info_cred})_\n"
+            "[ 4 ] *Ticket Alimentação* _(1x)_\n"
+            "[ 5 ] *VR Alimentação* _(1x)_\n"
+            "[ 6 ] *Alelo* _(1x)_"
         )
 
     def _bloco_status_cadastro_topo(self, sessao: SessaoCliente) -> str:
-        """Exibe o destaque de cadastro/identificação logo no topo do atendimento."""
+        """Exibe a opção de cadastro/identificação de forma enxuta no topo."""
         if sessao.cadastro:
             cad = sessao.cadastro
+            end_curto = cad.formatar_endereco_completo() if cad.cep else "CEP não informado"
             return (
-                f"👤 *CLIENTE IDENTIFICADO:* *{cad.apelido}* (CPF: `{formatar_cpf(cad.cpf)}` | "
-                f"Nasc.: {cad.data_nascimento})\n"
-                "   ↳ Comandos do cadastro: *meu cadastro* | *editar cadastro* | *remover cadastro*\n\n"
+                f"👤 *Cadastro:* *{cad.apelido}* (`{formatar_cpf(cad.cpf)}`)\n"
+                f"📍 *Entrega:* {end_curto}\n"
+                "   ↳ _editar cadastro_ | _remover cadastro_\n\n"
             )
         return (
-            "🆕 *CADASTRO RÁPIDO / ENTRAR COM CPF (OPCIONAL LOGO NO INÍCIO):*\n"
-            "• Digite *0* ou *cadastro* para se cadastrar em 1 linha (*Apelido + CPF + Data de Nascimento*) "
-            "ou entrar com seu CPF e recuperar sua compra anterior!\n\n"
+            "[ 0 ] *Cadastro / Entrar com CPF* _(Apelido + CPF + Nascimento + CEP)_\n\n"
+        )
+
+    def texto_boas_vindas_inicial(self, sessao: Optional[SessaoCliente] = None) -> str:
+        """
+        Tela inicial limpa e essencial:
+        Saudação oficial + Data/Hora + Cidade/Temperatura + Cadastro + Menu.
+        """
+        agora = datetime.now()
+        saudacao, _, _ = pegar_saudacao()
+        tempo = pegar_tempo_itabuna()
+        menu_txt = self.texto_menu_completo(sessao)
+
+        return (
+            f"{saudacao}\n"
+            f"📅 *Data/Hora:* {agora.strftime('%d/%m/%Y às %H:%M')}\n"
+            f"📍 *Cidade:* Itabuna-BA | 🌡️ *Temperatura:* {tempo}\n\n"
+            f"{menu_txt}"
         )
 
     def texto_menu_completo(self, sessao: Optional[SessaoCliente] = None) -> str:
-        """Renderiza o cardápio completo com destaque para o cadastro simples logo no início."""
+        """Renderiza o menu de forma objetiva, sem poluição visual."""
         _, periodo, icone = pegar_saudacao()
         titulos_turno = {
             "manhã": "MENU DA MANHÃ",
@@ -1303,23 +1618,14 @@ class MadeBot:
         bebidas_txt = self._formatar_lista_categoria("bebida")
 
         return (
-            f"{icone} *{titulo_atual} — LANCHONETE MADEBOT (ITABUNA/BA)*\n\n"
+            f"{icone} *{titulo_atual} — MADBOT*\n\n"
             f"{topo_cadastro}"
             f"*🍕 COMIDAS*\n{comidas_txt}\n\n"
             f"*🥤 BEBIDAS*\n{bebidas_txt}\n\n"
-            "*🛵 FRETE ITABUNA*\n"
-            "• Jorge Amado: *GRÁTIS* 🎉 | Centro: R$ 5,00\n"
-            "• São Caetano / Conceição: R$ 6,00 | Lomar / Califórnia: R$ 7,00\n"
-            "• Santo Antônio: R$ 8,00 | Pedro Jerônimo / Ferrão: R$ 10,00 | Outros: R$ 12,00\n"
-            "🎁 *PROMOÇÃO ESPECIAL:* Compras a partir de *R$ 170,00* ganham *FRETE GRÁTIS + 5% DE DESCONTO*!\n\n"
-            f"{self._texto_formas_pagamento_info()}\n\n"
-            "💡 *Dicas rápidas (opções funcionais):*\n"
-            "• *0* (Cadastro / Entrar com CPF) | *1* (Comidas) | *2* (Bebidas) | *3* (Atendente)\n"
-            "• *editar cadastro* | *remover cadastro* | *meu cadastro*\n"
-            "• *adicionar [item]* ou digite direto (ex: _2 pizzas assadas - sem cebola_)\n"
-            "• *diminuir 1 [item]* ou *remover [item]* (alterar carrinho)\n"
-            "• *carrinho* (ver resumo) | *frete* (consultar entrega) | *pagamento* (ver condições)\n"
-            "• *fechar* (escolher pagamento e concluir) | *status* (acompanhar pedido/fila) | *sair*"
+            "*🛵 FRETE ITABUNA-BA:* Jorge Amado: *GRÁTIS* | Demais bairros: *R$ 12,00* "
+            "_(Grátis + 5% OFF a partir de R$ 170,00)_\n\n"
+            "📌 *OPÇÕES:* [ 0 ] Cadastro | [ 1 ] Comidas | [ 2 ] Bebidas | [ 3 ] Atendente | "
+            "*carrinho* | *fechar* | *status* | *sair*"
         )
 
     def _formatar_resumo_compra_anterior(self, ult: PedidoFinalizado) -> str:
@@ -1332,9 +1638,9 @@ class MadeBot:
         )
         data_txt = f" em {ult.criado_em}" if ult.criado_em else ""
         return (
-            f"📦 *COMPRA ANTERIOR ENCONTRADA ({ult.id_pedido}{data_txt}):*\n"
+            f"📦 *COMPRA ANTERIOR ({ult.id_pedido}{data_txt}):*\n"
             f"{linhas_itens}\n"
-            f"   • Bairro: *{ult.bairro}* | Total pago: *R$ {ult.total:.2f}* ({ult.forma_pagamento})"
+            f"   • Bairro: *{ult.bairro}* | Total: *R$ {ult.total:.2f}* ({ult.forma_pagamento})"
         )
 
     def _montar_tela_pos_cadastro(
@@ -1343,39 +1649,38 @@ class MadeBot:
         titulo_status: str,
         ultimo_pedido: Optional[PedidoFinalizado],
     ) -> str:
-        """Exibe os dados cadastrais, opções de editar/remover e ações sobre a compra anterior."""
+        """Exibe os dados cadastrais completos (incluindo CEP/endereço) e ações da compra anterior."""
         cad = sessao.cadastro
         assert cad is not None
 
         _, _, idade = validar_data_nascimento(cad.data_nascimento)
-        faixa_txt = "Maior de 18 anos (+18 liberado automaticamente)" if idade >= 18 else "Menor de 18 anos"
-        banco_txt = "PostgreSQL Cloud ☁️" if self.db.conectado_nuvem else "Memória Local (configure DATABASE_URL para PostgreSQL Cloud)"
+        faixa_txt = "+18 liberado" if idade >= 18 else "Menor de 18 anos"
+        banco_txt = "PostgreSQL Nuvem ☁️" if self.db.conectado_nuvem else "Armazenamento Local"
 
         linhas = [
             f"{titulo_status}\n",
-            "🪪 *DADOS DO SEU CADASTRO:*",
-            f"• Como quer ser chamado(a): *{cad.apelido}*",
-            f"• CPF (identificador): `{formatar_cpf(cad.cpf)}`",
-            f"• Data de nascimento: *{cad.data_nascimento}* ({idade} anos — {faixa_txt})",
-            f"• Armazenamento: _{banco_txt}_\n",
-            "🛠️ *Gerenciar Cadastro:*",
-            "• Digite *editar cadastro* para alterar seu apelido ou data de nascimento",
-            "• Digite *remover cadastro* para excluir seus dados do sistema\n",
+            "🪪 *DADOS DO CADASTRO:*",
+            f"• Apelido: *{cad.apelido}*",
+            f"• CPF: `{formatar_cpf(cad.cpf)}`",
+            f"• Nascimento: *{cad.data_nascimento}* ({idade} anos — {faixa_txt})",
+            f"• Endereço: *{cad.formatar_endereco_completo()}*",
+            f"• Banco: _{banco_txt}_\n",
+            "🛠️ *Gerenciar:* *editar cadastro* | *remover cadastro*\n",
         ]
 
         if ultimo_pedido and ultimo_pedido.itens:
             sessao.estado = EstadoConversa.AGUARDANDO_ACAO_POS_CADASTRO
             linhas.extend([
                 self._formatar_resumo_compra_anterior(ultimo_pedido),
-                "\n🔄 *O que você deseja fazer agora?*",
-                "1️⃣ *Novo pedido* (começar um carrinho vazio do zero)",
-                "2️⃣ *Adicionar no existente* (carregar a compra anterior no carrinho para acrescentar mais itens)",
-                "3️⃣ *Pedir de novo* (repetir exatamente a compra anterior)",
-                "\nDigite *1*, *2*, *3* (ou *editar cadastro* / *remover cadastro*):",
+                "\n🔄 *O que deseja fazer?*",
+                "[ 1 ] *Novo pedido* (começar carrinho vazio)",
+                "[ 2 ] *Adicionar no existente* (mesclar compra anterior no carrinho)",
+                "[ 3 ] *Pedir de novo* (repetir compra anterior)",
+                "\nDigite *1*, *2* ou *3*:",
             ])
         else:
             sessao.estado = EstadoConversa.MENU
-            linhas.append("🛒 Nenhuma compra anterior encontrada para este CPF. Digite *menu* ou já envie seu pedido!")
+            linhas.append("Digite *menu* ou envie seu pedido diretamente!")
 
         return "\n".join(linhas)
 
@@ -1386,10 +1691,10 @@ class MadeBot:
                 ult = sessao.ultimo_pedido_finalizado
                 return (
                     f"Seu carrinho atual está vazio{saudacao_nome}.\n"
-                    f"📦 Último pedido registrado: *{ult.id_pedido}* (Total: R$ {ult.total:.2f}).\n"
-                    "Digite *pedir de novo* para repetir, *status* para acompanhar ou *menu* para escolher novos itens!"
+                    f"📦 Último pedido: *{ult.id_pedido}* (Total: R$ {ult.total:.2f}).\n"
+                    "Digite *pedir de novo*, *status* ou *menu*!"
                 )
-            return f"Seu carrinho está vazio no momento{saudacao_nome}. Digite *menu* para escolher algo!"
+            return f"Seu carrinho está vazio{saudacao_nome}. Digite *menu* para escolher!"
 
         num_pedido = self._garantir_numero_pedido(sessao)
         calculo = self._calcular_totais(sessao)
@@ -1401,42 +1706,42 @@ class MadeBot:
             obs_txt = f" _(Obs: {item.obs})_" if item.obs else ""
             linhas.append(f"• {item.qtd}x {produto.nome} = R$ {valor_item:.2f}{obs_txt}")
 
-        linhas.append(f"\nSubtotal dos produtos: *R$ {calculo['subtotal']:.2f}*")
+        linhas.append(f"\nSubtotal: *R$ {calculo['subtotal']:.2f}*")
 
         if calculo["promo_ativa"]:
-            linhas.append("🎉 *PROMOÇÃO +R$ 170 ATIVADA!* Frete Grátis + 5% de Desconto!")
+            linhas.append("🎉 *PROMOÇÃO +R$ 170 ATIVADA!* Frete Grátis + 5% OFF!")
             linhas.append(f"🏷️ Desconto (5%): *- R$ {calculo['desconto']:.2f}*")
         else:
             linhas.append(
-                f"💡 Faltam *R$ {calculo['falta_promo']:.2f}* para ganhar *Frete Grátis + 5% OFF*!"
+                f"💡 Faltam *R$ {calculo['falta_promo']:.2f}* para *Frete Grátis + 5% OFF*!"
             )
 
         if sessao.bairro:
             frete_txt = "GRÁTIS 🎉" if calculo["frete_cobrado"] == 0 else f"R$ {calculo['frete_cobrado']:.2f}"
             linhas.append(f"🛵 Entrega ({sessao.bairro}): *{frete_txt}*")
+            if sessao.endereco_entrega:
+                linhas.append(f"📍 Local: _{sessao.endereco_entrega}_")
             linhas.append(f"💰 *TOTAL FINAL: R$ {calculo['total_com_frete']:.2f}*")
         else:
             linhas.append(f"💰 *TOTAL PARCIAL (sem frete): R$ {calculo['total_com_frete']:.2f}*")
-            linhas.append("📍 Bairro ainda não informado (informe no fechamento ou digite *frete*).")
+            linhas.append("📍 Informe seu bairro ou faça o cadastro (*0*) para calcular a entrega.")
 
         linhas.append(
-            "\nOpções: *fechar* | *adicionar [item]* | *diminuir 1 [item]* | "
-            "*remover [item]* | *obs [item]: [nota]* | *status* | *sair*"
+            "\nOpções: *fechar* | *adicionar [item]* | *diminuir 1 [item]* | *remover [item]* | *sair*"
         )
         return "\n".join(linhas)
 
     def _consultar_status_geral(self, sessao: SessaoCliente) -> str:
-        linhas = ["📊 *STATUS DO SEU ATENDIMENTO E ENTREGA*\n"]
+        linhas = ["📊 *STATUS DO ATENDIMENTO E ENTREGA*\n"]
 
         if sessao.cadastro:
             linhas.append(
-                f"🪪 *Cliente cadastrado:* *{sessao.cadastro.apelido}* "
-                f"(CPF: `{formatar_cpf(sessao.cadastro.cpf)}`)\n"
+                f"🪪 *Cliente:* *{sessao.cadastro.apelido}* (`{formatar_cpf(sessao.cadastro.cpf)}`)\n"
             )
 
         if sessao.ultimo_pedido_finalizado:
             ult = sessao.ultimo_pedido_finalizado
-            promo_info = " (com 5% OFF + Frete Grátis)" if ult.promo_aplicada else ""
+            promo_info = " (5% OFF + Frete Grátis)" if ult.promo_aplicada else ""
             pag_info = (
                 f"{ult.forma_pagamento} ({ult.parcelas}x de R$ {ult.total / ult.parcelas:.2f} sem juros)"
                 if ult.forma_pagamento == "Cartão de Crédito" and ult.parcelas > 1
@@ -1444,16 +1749,15 @@ class MadeBot:
             )
             linhas.extend([
                 f"📦 *Pedido {ult.id_pedido}:* Saiu para entrega! 🛵💨",
-                f"• Bairro de destino: *{ult.bairro}*",
-                f"• Valor total: *R$ {ult.total:.2f}*{promo_info}",
+                f"• Destino: *{ult.endereco_entrega or ult.bairro}*",
+                f"• Total: *R$ {ult.total:.2f}*{promo_info}",
                 f"• Pagamento: *{pag_info}*",
-                f"• Entregador: *{ult.entregador}*",
-                f"• Veículo: *{ult.veiculo}* | Placa (fictícia): *{ult.placa}*",
-                "• Previsão de chegada: *30 a 40 min*\n",
+                f"• Entregador: *{ult.entregador}* ({ult.veiculo} — {ult.placa})",
+                "• Previsão: *30 a 40 min*\n",
             ])
         elif sessao.carrinho:
             num_ped = self._garantir_numero_pedido(sessao)
-            linhas.append(f"🛒 *Pedido {num_ped}:* Em montagem no carrinho (digite *fechar* para concluir).\n")
+            linhas.append(f"🛒 *Pedido {num_ped}:* Em montagem (digite *fechar* para concluir).\n")
         else:
             linhas.append("📦 *Entrega:* Nenhum pedido finalizado ainda.\n")
 
@@ -1461,40 +1765,23 @@ class MadeBot:
             pos = sessao.posicao_fila
             fila_txt = "Você é o próximo!" if pos == 1 else f"{pos - 1} pessoa(s) na frente"
             linhas.extend([
-                f"🎧 *Atendimento Humano ({sessao.protocolo_atendimento}):*",
-                f"• Atendente responsável: *{sessao.atendente_escolhido}*",
-                f"• Posição na fila: *{pos}º lugar* ({fila_txt})\n",
+                f"🎧 *Atendimento ({sessao.protocolo_atendimento}):* {sessao.atendente_escolhido} — *{pos}º lugar* ({fila_txt})\n",
             ])
-        else:
-            linhas.append("🎧 *Atendimento Humano:* Nenhum chamado aberto (digite *3* para falar com atendente).\n")
 
-        linhas.append("Digite *menu* para voltar ao cardápio ou *sair* para encerrar.")
+        linhas.append("Digite *menu* para voltar ou *sair* para encerrar.")
         return "\n".join(linhas)
 
-    # --- Fluxos Auxiliares de Edição, Pagamento e Fechamento ---
+    # --- Fluxos Auxiliares de Pagamento e Fechamento ---
     def _iniciar_escolha_pagamento(self, sessao: SessaoCliente) -> str:
         calculo = self._calcular_totais(sessao)
         total = calculo["total_com_frete"]
-        max_parcelas = calcular_max_parcelas_credito(total)
-
-        if max_parcelas == 1:
-            regra_credito = f"1x de R$ {total:.2f} (à vista — parcelamento disponível acima de R$ 80,00)"
-        elif max_parcelas == 2:
-            regra_credito = f"1x ou até 2x de R$ {total / 2:.2f} sem juros"
-        else:
-            regra_credito = f"1x, 2x ou até 3x de R$ {total / 3:.2f} sem juros"
-
         sessao.estado = EstadoConversa.AGUARDANDO_FORMA_PAGAMENTO
+
         return (
             "💳 *ESCOLHA A FORMA DE PAGAMENTO*\n"
-            f"💰 Valor total a pagar: *R$ {total:.2f}*\n\n"
-            "1️⃣ *Pix* (À vista — libera QR Code na hora)\n"
-            "2️⃣ *Cartão de Débito* (À vista - 1x)\n"
-            f"3️⃣ *Cartão de Crédito* ({regra_credito})\n"
-            "4️⃣ *Ticket Alimentação* (1x)\n"
-            "5️⃣ *VR Alimentação* (1x)\n"
-            "6️⃣ *Alelo* (1x)\n\n"
-            "Digite o *número (1 a 6)* ou o *nome* da forma de pagamento desejada:"
+            f"💰 Total a pagar: *R$ {total:.2f}*\n\n"
+            f"{self._texto_formas_pagamento_caixinhas(total)}\n\n"
+            "Digite o *número (1 a 6)* ou o *nome* da opção desejada:"
         )
 
     def _proximo_passo_pos_adicao(self, sessao: SessaoCliente, prefixo_aviso: str = "") -> str:
@@ -1509,9 +1796,9 @@ class MadeBot:
                 return (
                     f"{bloco_prefixo}"
                     f"🍕 Você selecionou *{prox.qtd}x Pizza*{obs_aviso}. Qual opção deseja?\n"
-                    "1️⃣ *Pizza Pré-assada* — R$ 30,00 cada\n"
-                    "2️⃣ *Pizza Assada na hora* — R$ 49,90 cada\n\n"
-                    "Digite *1* (Pré-assada) ou *2* (Assada):"
+                    "[ 1 ] *Pizza Pré-assada* — R$ 30,00 cada\n"
+                    "[ 2 ] *Pizza Assada na hora* — R$ 49,90 cada\n\n"
+                    "Digite *1* ou *2*:"
                 )
 
             if prox.chave == "agua_indefinida":
@@ -1519,9 +1806,9 @@ class MadeBot:
                 return (
                     f"{bloco_prefixo}"
                     f"💧 Você selecionou *{prox.qtd}x Água*{obs_aviso}. Qual você prefere?\n"
-                    "1️⃣ *Água sem gás* — R$ 3,00 cada\n"
-                    "2️⃣ *Água com gás* — R$ 4,00 cada\n\n"
-                    "Digite *1* (Sem gás) ou *2* (Com gás):"
+                    "[ 1 ] *Água sem gás* — R$ 3,00 cada\n"
+                    "[ 2 ] *Água com gás* — R$ 4,00 cada\n\n"
+                    "Digite *1* ou *2*:"
                 )
 
         if sessao.itens_pendentes_18:
@@ -1529,13 +1816,13 @@ class MadeBot:
                 sessao.estado = EstadoConversa.AGUARDANDO_ANO_NASCIMENTO
                 return (
                     f"{bloco_prefixo}"
-                    "🔞 Seu pedido inclui bebida alcoólica (+18). Digite seu *ano de nascimento* (ex: 1998) para liberar:"
+                    "🔞 Seu pedido inclui bebida alcoólica (+18). Digite seu *ano de nascimento* (ex: 1998):"
                 )
             sessao.estado = EstadoConversa.AGUARDANDO_CPF_18
             return (
                 f"{bloco_prefixo}"
-                f"🔞 Seu pedido inclui bebida alcoólica (+18, limite de {LIMITE_BEBIDA_ALCOOLICA_POR_CPF} un. por compra/CPF). "
-                "Para liberar, digite seu *CPF (11 números)* (ou digite *0* para fazer seu cadastro completo):"
+                f"🔞 Bebida alcoólica (+18, máx. {LIMITE_BEBIDA_ALCOOLICA_POR_CPF} un. por compra/CPF). "
+                "Digite seu *CPF (11 números)* (ou *0* para cadastro completo):"
             )
 
         sessao.estado = EstadoConversa.MENU
@@ -1598,7 +1885,7 @@ class MadeBot:
         if not sessao.carrinho:
             sessao.limpar_carrinho()
 
-        return f"🗑️ Removido(s) *{removido_total}x {nome_oficial}* do carrinho!\n\n{self._resumo_carrinho(sessao)}"
+        return f"🗑️ Removido(s) *{removido_total}x {nome_oficial}*!\n\n{self._resumo_carrinho(sessao)}"
 
     def _processar_observacao_posterior(self, sessao: SessaoCliente, msg_raw: str) -> str:
         if not sessao.carrinho:
@@ -1617,11 +1904,11 @@ class MadeBot:
         nova_obs = match.group(2).strip()
 
         if not nova_obs:
-            return "Informe o texto da observação após os dois-pontos (ex: _obs pizza: sem cebola_)."
+            return "Informe o texto da observação após os dois-pontos."
 
         chaves_compativeis = self._resolver_chaves_carrinho(sessao, termo_item)
         if not chaves_compativeis:
-            return f"Não encontrei *{termo_bruto}* no carrinho para adicionar observação."
+            return f"Não encontrei *{termo_bruto}* no carrinho."
 
         if len(chaves_compativeis) > 1:
             opcoes = " ou ".join(f"*{CARDAPIO[c].nome}*" for c in chaves_compativeis)
@@ -1640,13 +1927,18 @@ class MadeBot:
                     f"{self._resumo_carrinho(sessao)}"
                 )
 
-        return f"Não encontrei *{termo_bruto}* no carrinho para adicionar observação."
+        return f"Não encontrei *{termo_bruto}* no carrinho."
 
     def _finalizar_pedido(self, usuario_id: str, sessao: SessaoCliente) -> str:
         num_pedido = self._garantir_numero_pedido(sessao)
         calculo = self._calcular_totais(sessao)
         entrega = self._alocar_entrega(sessao, calculo["total_com_frete"])
         bairro_destino = sessao.bairro or "Itabuna"
+        endereco_completo = (
+            sessao.cadastro.formatar_endereco_completo()
+            if sessao.cadastro and sessao.cadastro.cep
+            else (sessao.endereco_entrega or f"Bairro {bairro_destino} — Itabuna-BA")
+        )
         cpf_cliente = sessao.cpf or "00000000000"
         forma_pag = sessao.forma_pagamento or "Pix"
         parcelas = sessao.parcelas
@@ -1676,6 +1968,7 @@ class MadeBot:
             "subtotal": calculo["subtotal"],
             "desconto": calculo["desconto"],
             "bairro": bairro_destino,
+            "endereco_entrega": endereco_completo,
             "frete": calculo["frete_cobrado"],
             "total": calculo["total_com_frete"],
             "cpf": cpf_cliente,
@@ -1703,6 +1996,7 @@ class MadeBot:
             entregador=entrega["entregador"],
             veiculo=entrega["veiculo"],
             placa=entrega["placa"],
+            endereco_entrega=endereco_completo,
             itens=itens_snapshot,
             criado_em=datetime.now().strftime("%d/%m/%Y %H:%M"),
         )
@@ -1736,16 +2030,12 @@ class MadeBot:
             f"• Subtotal: R$ {calculo['subtotal']:.2f}\n"
             f"{bloco_promo}"
             f"• CPF na nota: {cpf_formatado}\n"
-            f"• Entrega: {bairro_destino} (Frete: {frete_txt})\n"
+            f"• Local de entrega: *{endereco_completo}*\n"
+            f"• Frete: {frete_txt}\n"
             f"• Total final: *R$ {calculo['total_com_frete']:.2f}*\n"
-            f"• Forma de pagamento: {detalhe_pagamento}\n"
+            f"• Pagamento: {detalhe_pagamento}\n"
             f"{bloco_pix}\n"
-            f"🛵 *DADOS DA ENTREGA:*\n"
-            f"• Entregador: *{entrega['entregador']}*\n"
-            f"• Veículo: *{entrega['veiculo']}* | Placa (fictícia): *{entrega['placa']}*\n"
-            f"• Previsão de entrega: *30 a 40 min*\n\n"
-            "Seu pedido ficou salvo no seu cadastro! Na próxima visita, basta entrar com seu CPF "
-            "para *pedir de novo*, *adicionar ao existente* ou iniciar um *novo pedido*.\n"
+            f"🛵 *ENTREGA:* {entrega['entregador']} | {entrega['veiculo']} ({entrega['placa']}) | Previsão: *30 a 40 min*\n\n"
             "Digite *status* para acompanhar ou *sair* para encerrar!"
         )
 
@@ -1764,37 +2054,35 @@ class MadeBot:
         sessao.estado = EstadoConversa.MENU
 
         aviso_fila = (
-            "Você é o próximo(a) e será atendido(a) em instantes!"
+            "Você é o próximo(a)!"
             if posicao == 1
             else f"Há *{posicao - 1} pessoa(s)* na sua frente."
         )
 
         return (
-            "🎧 *ATENDIMENTO ENCAMINHADO COM SUCESSO!*\n"
-            f"• Cliente: *{nome_cliente}*\n"
-            f"• Atendente: *{atendente}*\n"
-            f"• Número do atendimento: *{protocolo}*\n"
-            f"• Lugar na fila: *{posicao}º lugar* ({aviso_fila})\n\n"
-            "Digite *status* para acompanhar sua fila, *menu* para o cardápio ou *sair* para encerrar."
+            "🎧 *ATENDIMENTO ENCAMINHADO!*\n"
+            f"• Cliente: *{nome_cliente}* | Atendente: *{atendente}*\n"
+            f"• Protocolo: *{protocolo}* | Fila: *{posicao}º lugar* ({aviso_fila})\n\n"
+            "Digite *status*, *menu* ou *sair*."
         )
 
-    # --- Manipuladores de Cadastro, Edição, Remoção e Compra Anterior ---
+    # --- Manipuladores de Cadastro, CEP, Número/Anotação, Edição e Remoção ---
     def _iniciar_fluxo_cadastro(self, sessao: SessaoCliente) -> str:
         if sessao.cadastro:
             ultimo = self.db.buscar_ultimo_pedido_por_cpf(sessao.cadastro.cpf)
             return self._montar_tela_pos_cadastro(
                 sessao,
-                f"👋 Olá novamente, *{sessao.cadastro.apelido}*! Seu cadastro já está ativo.",
+                f"👋 Olá novamente, *{sessao.cadastro.apelido}*!",
                 ultimo,
             )
 
         sessao.estado = EstadoConversa.AGUARDANDO_DADOS_CADASTRO
         return (
-            "🪪 *CADASTRO SIMPLES / IDENTIFICAÇÃO POR CPF*\n\n"
+            "🪪 *CADASTRO SIMPLES / ENTRAR COM CPF*\n\n"
             "Digite **na mesma linha**:\n"
-            "👉 *Como quer ser chamado(a)* + *CPF (11 números)* + *Data de Nascimento (DD/MM/AAAA)*\n"
-            "📌 Exemplo: `João Silva 12345678901 15/05/1995`\n\n"
-            "💡 _Se você já tem cadastro conosco, pode digitar apenas o seu **CPF** para carregar seus dados e sua compra anterior!_"
+            "👉 *Como quer ser chamado(a)* + *CPF* + *Data de Nascimento* + *CEP*\n"
+            "📌 Exemplo: `João Silva 12345678901 15/05/1995 45600-080`\n\n"
+            "💡 _Já tem cadastro? Digite apenas o seu **CPF** para carregar seus dados e pedido anterior._"
         )
 
     def _tratar_estado_dados_cadastro(
@@ -1809,56 +2097,123 @@ class MadeBot:
         apenas_digitos = re.sub(r"\D", "", texto)
         if re.fullmatch(r"[\d.\-]+", texto) and len(apenas_digitos) == 11:
             if not validar_cpf(apenas_digitos):
-                return "❌ CPF inválido! Digite um CPF válido ou envie na mesma linha: *Apelido + CPF + Data de Nascimento*."
+                return "❌ CPF inválido! Digite um CPF válido ou envie: *Apelido + CPF + Nascimento + CEP*."
 
             cliente_existente = self.db.buscar_cliente_por_cpf(apenas_digitos)
             if not cliente_existente:
                 return (
-                    f"🔍 Não encontrei cadastro para o CPF `{formatar_cpf(apenas_digitos)}`.\n"
-                    "Para criar agora, digite **na mesma linha**: *Como quer ser chamado(a) + CPF + Data de Nascimento*\n"
-                    "📌 Exemplo: `Maria Souza 12345678901 20/08/1992`"
+                    f"🔍 Cadastro não encontrado para `{formatar_cpf(apenas_digitos)}`.\n"
+                    "Digite **na mesma linha**: *Apelido + CPF + Data de Nascimento + CEP*\n"
+                    "📌 Exemplo: `Maria Souza 12345678901 20/08/1992 45600-080`"
                 )
 
             if telefone_whatsapp and not cliente_existente.telefone_whatsapp:
                 cliente_existente = self.db.salvar_ou_atualizar_cliente(
-                    cliente_existente.cpf,
-                    cliente_existente.apelido,
-                    cliente_existente.data_nascimento,
+                    cpf=cliente_existente.cpf,
+                    apelido=cliente_existente.apelido,
+                    data_nascimento=cliente_existente.data_nascimento,
+                    cep=cliente_existente.cep,
+                    logradouro=cliente_existente.logradouro,
+                    bairro=cliente_existente.bairro,
+                    numero_casa=cliente_existente.numero_casa,
+                    anotacao_entrega=cliente_existente.anotacao_entrega,
                     telefone_whatsapp=telefone_whatsapp,
                 )
 
             ultimo_pedido = self._vincular_cliente_na_sessao(sessao, cliente_existente)
             return self._montar_tela_pos_cadastro(
                 sessao,
-                f"✅ Bem-vindo(a) de volta, *{cliente_existente.apelido}*! Cadastro reconhecido pelo CPF.",
+                f"✅ Bem-vindo(a) de volta, *{cliente_existente.apelido}*!",
                 ultimo_pedido,
             )
 
-        # Caso 2: Linha única com Apelido + CPF + Data de Nascimento
-        apelido, cpf_limpo, data_nasc, erro = parse_cadastro_linha_unica(texto)
-        if erro or not apelido or not cpf_limpo or not data_nasc:
+        # Caso 2: Linha única com Apelido + CPF + Data de Nascimento + CEP
+        apelido, cpf_limpo, data_nasc, cep_limpo, erro = parse_cadastro_linha_unica(texto)
+        if erro or not apelido or not cpf_limpo or not data_nasc or not cep_limpo:
             return (
                 f"{erro}\n\n"
                 "Formato esperado na mesma linha:\n"
-                "📌 `Como quer ser chamado + CPF + Data de Nascimento`\n"
-                "Exemplo: `Carlos Lima 12345678901 10/04/1990`"
+                "📌 `Apelido + CPF + Data de Nascimento + CEP`\n"
+                "Exemplo: `Carlos Lima 12345678901 10/04/1990 45600-080`"
             )
 
-        ja_existia = self.db.buscar_cliente_por_cpf(cpf_limpo) is not None
-        cliente_salvo = self.db.salvar_ou_atualizar_cliente(
+        info_cep = consultar_cep_localizacao(cep_limpo)
+        cliente_parcial = self.db.salvar_ou_atualizar_cliente(
             cpf=cpf_limpo,
             apelido=apelido,
             data_nascimento=data_nasc,
+            cep=cep_limpo,
+            logradouro=info_cep["logradouro"],
+            bairro=info_cep["bairro"],
             telefone_whatsapp=telefone_whatsapp,
         )
-        ultimo_pedido = self._vincular_cliente_na_sessao(sessao, cliente_salvo)
+        self._vincular_cliente_na_sessao(sessao, cliente_parcial)
+        sessao.estado = EstadoConversa.AGUARDANDO_NUMERO_ANOTACAO_ENDERECO
 
-        titulo = (
-            f"✅ Cadastro atualizado com sucesso para *{cliente_salvo.apelido}*!"
-            if ja_existia
-            else f"🎉 Cadastro criado com sucesso, *{cliente_salvo.apelido}*!"
+        frete_est, bairro_fmt = calcular_frete(info_cep["bairro"])
+        frete_info = "GRÁTIS 🎉" if frete_est == 0 else f"R$ {frete_est:.2f}"
+
+        return (
+            f"📍 *LOCALIZAÇÃO ENCONTRADA PELO CEP `{formatar_cep(cep_limpo)}`:*\n"
+            f"• Logradouro: *{info_cep['logradouro']}*\n"
+            f"• Bairro: *{bairro_fmt}* ({info_cep['cidade']}-{info_cep['uf']}) — Frete: *{frete_info}*\n\n"
+            "🏠 Agora confirme **apenas o número da casa** e, se quiser, deixe sua **anotação** de entrega:\n"
+            "📌 Exemplo: `142 - Portão branco, ao lado da padaria` (ou apenas `142`)"
         )
-        return self._montar_tela_pos_cadastro(sessao, titulo, ultimo_pedido)
+
+    def _tratar_estado_numero_anotacao_endereco(
+        self,
+        sessao: SessaoCliente,
+        msg_raw: str,
+    ) -> str:
+        """Registra o número da casa e a anotação opcional do cliente no cadastro."""
+        if not sessao.cadastro:
+            sessao.estado = EstadoConversa.MENU
+            return "Sessão expirada. Digite *0* ou *cadastro* para iniciar novamente."
+
+        entrada = msg_raw.strip()
+        if not entrada:
+            return "❌ Informe o *número da casa* (ex: `142` ou `142 - Portão branco`):"
+
+        # Separa número da casa e anotação por '-', ',', ';' ou 'obs:'
+        match_sep = re.match(
+            r"^([A-Za-z0-9/\-]+(?:\s*(?:casa|apto|ap|bloco|bl|fundos|s/n)\s*[A-Za-z0-9]*)?)"
+            r"(?:\s*(?:[-,;]|obs(?:ervacao|ervação)?\s*[:\-])\s*(.+))?$",
+            entrada,
+            flags=re.IGNORECASE,
+        )
+        if match_sep:
+            numero_casa = match_sep.group(1).strip().upper()
+            anotacao = (match_sep.group(2) or "").strip()
+        else:
+            partes = entrada.split(" ", 1)
+            numero_casa = partes[0].strip().upper()
+            anotacao = partes[1].strip() if len(partes) > 1 else ""
+
+        if not re.search(r"(\d|s/n|sn)", numero_casa, flags=re.IGNORECASE):
+            return (
+                "❌ Informe um *número de casa* válido (ou `S/N` se não houver número), "
+                "seguido da anotação opcional. Ex: `142 - Casa de esquina`:"
+            )
+
+        cad = sessao.cadastro
+        cliente_atualizado = self.db.salvar_ou_atualizar_cliente(
+            cpf=cad.cpf,
+            apelido=cad.apelido,
+            data_nascimento=cad.data_nascimento,
+            cep=cad.cep,
+            logradouro=cad.logradouro,
+            bairro=cad.bairro,
+            numero_casa=numero_casa,
+            anotacao_entrega=anotacao,
+            telefone_whatsapp=cad.telefone_whatsapp,
+        )
+        ultimo_pedido = self._vincular_cliente_na_sessao(sessao, cliente_atualizado)
+        return self._montar_tela_pos_cadastro(
+            sessao,
+            f"🎉 Cadastro concluído com sucesso, *{cliente_atualizado.apelido}*!",
+            ultimo_pedido,
+        )
 
     def _tratar_estado_acao_pos_cadastro(
         self,
@@ -1887,37 +2242,35 @@ class MadeBot:
         if msg in ("2", "adicionar", "adicionar existente", "adicionar no existente", "somar"):
             if not ultimo or not ultimo.itens:
                 sessao.estado = EstadoConversa.MENU
-                return "Você não possui itens na compra anterior. Digite o que deseja pedir agora!"
+                return "Você não possui itens na compra anterior. Digite o que deseja pedir!"
 
             avisos = self._carregar_itens_compra_anterior(sessao, ultimo, limpar_antes=False)
             sessao.estado = EstadoConversa.MENU
             bloco_aviso = ("\n".join(avisos) + "\n\n") if avisos else ""
             return (
-                f"{bloco_aviso}➕ Itens da sua compra anterior (*{ultimo.id_pedido}*) foram adicionados ao seu pedido atual!\n"
-                "Pode digitar novos itens para acrescentar ou *fechar* quando estiver pronto:\n\n"
+                f"{bloco_aviso}➕ Itens da compra anterior (*{ultimo.id_pedido}*) adicionados ao pedido atual!\n\n"
                 f"{self._resumo_carrinho(sessao)}"
             )
 
         if msg in ("3", "pedir de novo", "repetir", "repetir pedido"):
             if not ultimo or not ultimo.itens:
                 sessao.estado = EstadoConversa.MENU
-                return "Você não possui uma compra anterior para repetir. Digite o que deseja pedir!"
+                return "Você não possui uma compra anterior para repetir."
 
             avisos = self._carregar_itens_compra_anterior(sessao, ultimo, limpar_antes=True)
             sessao.estado = EstadoConversa.MENU
             bloco_aviso = ("\n".join(avisos) + "\n\n") if avisos else ""
             return (
-                f"{bloco_aviso}🔁 Pedido anterior (*{ultimo.id_pedido}*) carregado no seu carrinho!\n"
-                "Digite *fechar* para concluir agora ou altere qualquer item se desejar:\n\n"
+                f"{bloco_aviso}🔁 Pedido anterior (*{ultimo.id_pedido}*) carregado no carrinho!\n\n"
                 f"{self._resumo_carrinho(sessao)}"
             )
 
         return (
-            "Escolha uma das opções abaixo:\n"
-            "• *1* — Criar *novo pedido*\n"
-            "• *2* — *Adicionar no existente* (mesclar com compra anterior)\n"
-            "• *3* — *Pedir de novo* (repetir compra anterior)\n"
-            "• Ou digite *editar cadastro* / *remover cadastro* / *menu*"
+            "Escolha uma opção:\n"
+            "[ 1 ] *Novo pedido*\n"
+            "[ 2 ] *Adicionar no existente*\n"
+            "[ 3 ] *Pedir de novo*\n"
+            "Ou digite *editar cadastro* | *remover cadastro* | *menu*"
         )
 
     def _iniciar_edicao_cadastro(self, sessao: SessaoCliente) -> str:
@@ -1928,11 +2281,10 @@ class MadeBot:
         cad = sessao.cadastro
         return (
             f"✏️ *EDITAR CADASTRO (CPF: `{formatar_cpf(cad.cpf)}`)*\n"
-            f"Dados atuais: *{cad.apelido}* | Nascimento: *{cad.data_nascimento}*\n\n"
-            "Digite o **novo apelido** e/ou a **nova data de nascimento** na mesma linha:\n"
-            "• Exemplo completo: `Carlinhos 15/05/1995`\n"
-            "• Só o apelido: `Carlinhos`\n"
-            "• Só a data: `15/05/1995`\n"
+            f"• Atual: *{cad.apelido}* | Nasc.: *{cad.data_nascimento}* | CEP: *{formatar_cep(cad.cep)}*\n"
+            f"• Endereço: *{cad.formatar_endereco_completo()}*\n\n"
+            "Digite os novos dados na mesma linha (Apelido, Data DD/MM/AAAA e/ou CEP 00000-000):\n"
+            "📌 Exemplo: `Carlinhos 15/05/1995 45600-080`\n"
             "_(Ou digite *cancelar* para voltar)_"
         )
 
@@ -1944,14 +2296,30 @@ class MadeBot:
         texto = msg_raw.strip()
         novo_apelido = sessao.cadastro.apelido
         nova_data = sessao.cadastro.data_nascimento
+        novo_cep = sessao.cadastro.cep
+        novo_logradouro = sessao.cadastro.logradouro
+        novo_bairro = sessao.cadastro.bairro
+        cep_alterado = False
 
         match_data = re.search(r"\b(\d{2}[/\-.]\d{2}[/\-.]\d{4})\b", texto)
         if match_data:
             valida, data_fmt, _ = validar_data_nascimento(match_data.group(1))
             if not valida:
-                return "❌ Data de nascimento inválida! Use o formato `DD/MM/AAAA` (ex: `15/05/1995`)."
+                return "❌ Data de nascimento inválida! Use `DD/MM/AAAA`."
             nova_data = data_fmt
             texto = (texto[: match_data.start()] + " " + texto[match_data.end() :]).strip()
+
+        match_cep = re.search(r"(?<!\d)(\d{5}-?\d{3})(?!\d)", texto)
+        if match_cep:
+            cep_digitos = re.sub(r"\D", "", match_cep.group(1))
+            if not validar_cep(cep_digitos):
+                return "❌ CEP inválido! Informe 8 dígitos (ex: `45600-080`)."
+            novo_cep = cep_digitos
+            info_cep = consultar_cep_localizacao(cep_digitos)
+            novo_logradouro = info_cep["logradouro"]
+            novo_bairro = info_cep["bairro"]
+            cep_alterado = True
+            texto = (texto[: match_cep.start()] + " " + texto[match_cep.end() :]).strip()
 
         texto_limpo = re.sub(r"[,;|/\-]+", " ", texto)
         texto_limpo = re.sub(r"\s+", " ", texto_limpo).strip()
@@ -1964,12 +2332,25 @@ class MadeBot:
             cpf=sessao.cadastro.cpf,
             apelido=novo_apelido,
             data_nascimento=nova_data,
+            cep=novo_cep,
+            logradouro=novo_logradouro,
+            bairro=novo_bairro,
+            numero_casa=sessao.cadastro.numero_casa,
+            anotacao_entrega=sessao.cadastro.anotacao_entrega,
             telefone_whatsapp=sessao.cadastro.telefone_whatsapp,
         )
         ultimo = self._vincular_cliente_na_sessao(sessao, atualizado)
+
+        if cep_alterado:
+            sessao.estado = EstadoConversa.AGUARDANDO_NUMERO_ANOTACAO_ENDERECO
+            return (
+                f"📍 Novo CEP `{formatar_cep(novo_cep)}` localizado: *{novo_logradouro}* — Bairro *{novo_bairro}*.\n"
+                "🏠 Confirme **apenas o número da casa** e sua **anotação** (ex: `142 - Portão azul`):"
+            )
+
         return self._montar_tela_pos_cadastro(
             sessao,
-            "✅ Dados do cadastro atualizados com sucesso!",
+            "✅ Dados do cadastro atualizados!",
             ultimo,
         )
 
@@ -1979,10 +2360,9 @@ class MadeBot:
 
         sessao.estado = EstadoConversa.AGUARDANDO_CONFIRMACAO_REMOCAO_CADASTRO
         return (
-            f"⚠️ *CONFIRMAÇÃO DE EXCLUSÃO DE CADASTRO*\n"
-            f"Tem certeza que deseja remover permanentemente o cadastro de *{sessao.cadastro.apelido}* "
-            f"(CPF: `{formatar_cpf(sessao.cadastro.cpf)}`)?\n\n"
-            "Digite *sim* para confirmar a remoção ou *nao* para manter:"
+            f"⚠️ Remover permanentemente o cadastro de *{sessao.cadastro.apelido}* "
+            f"(CPF: `{formatar_cpf(sessao.cadastro.cpf)}`)?\n"
+            "Digite *sim* para confirmar ou *nao* para cancelar:"
         )
 
     def _tratar_estado_confirmacao_remocao_cadastro(
@@ -1997,8 +2377,8 @@ class MadeBot:
                 sessao.desvincular_cadastro()
                 sessao.estado = EstadoConversa.MENU
                 return (
-                    f"🗑️ Cadastro vinculado ao CPF `{cpf_removido}` removido com sucesso!\n"
-                    "Você pode criar um novo cadastro a qualquer momento digitando *0* ou *cadastro*."
+                    f"🗑️ Cadastro `{cpf_removido}` removido com sucesso!\n"
+                    "Digite *0* ou *cadastro* para criar um novo quando quiser."
                 )
 
         sessao.estado = EstadoConversa.MENU
@@ -2016,7 +2396,7 @@ class MadeBot:
         elif msg in ("2", "assada", "pizza assada"):
             chave_pizza = "pizza_assada"
         else:
-            return "Opção inválida. Digite *1* para *Pizza Pré-assada (R$ 30,00)* ou *2* para *Pizza Assada (R$ 49,90)*:"
+            return "Opção inválida. Digite *1* (Pré-assada — R$ 30,00) ou *2* (Assada — R$ 49,90):"
 
         sessao.fila_pendencias.pop(0)
         self._adicionar_item_carrinho(sessao, chave_pizza, pendencia.qtd, pendencia.obs)
@@ -2033,7 +2413,7 @@ class MadeBot:
         elif msg in ("2", "com", "com gas", "agua com gas"):
             chave_agua = "agua_gas"
         else:
-            return "Opção inválida. Digite *1* para *Água sem gás (R$ 3,00)* ou *2* para *Água com gás (R$ 4,00)*:"
+            return "Opção inválida. Digite *1* (Água sem gás — R$ 3,00) ou *2* (Água com gás — R$ 4,00):"
 
         sessao.fila_pendencias.pop(0)
         self._adicionar_item_carrinho(sessao, chave_agua, pendencia.qtd, pendencia.obs)
@@ -2044,7 +2424,6 @@ class MadeBot:
         if not validar_cpf(cpf_limpo):
             return "❌ CPF inválido! Digite um CPF válido com 11 números (ex: 12345678901) ou *cancelar*."
 
-        # Verifica se o CPF já possui cadastro no banco (valida idade automaticamente)
         cadastro_existente = self.db.buscar_cliente_por_cpf(cpf_limpo)
         ja_comprado_cpf = self.db.consultar_total_alcool_cpf(cpf_limpo)
         qtd_pendente = sum(item.qtd for item in sessao.itens_pendentes_18)
@@ -2056,8 +2435,7 @@ class MadeBot:
             sessao.estado = EstadoConversa.MENU
             aviso_cota = (
                 f"🚫 *Limite por CPF atingido!* Este CPF já adquiriu *{ja_comprado_cpf}* bebida(s) alcoólica(s) "
-                f"e o teto permitido é de *{LIMITE_BEBIDA_ALCOOLICA_POR_CPF} unidades por CPF* "
-                f"(saldo restante: *{saldo_cpf} un.*). Os itens +18 pendentes foram descartados."
+                f"(teto: *{LIMITE_BEBIDA_ALCOOLICA_POR_CPF} un.* | saldo: *{saldo_cpf} un.*)."
             )
             return f"{aviso_cota}\n\n{self._resumo_carrinho(sessao)}"
 
@@ -2075,13 +2453,13 @@ class MadeBot:
             sessao.itens_pendentes_18.clear()
             sessao.estado = EstadoConversa.MENU
             return (
-                f"✅ Cadastro de *{cadastro_existente.apelido}* reconhecido (+18 confirmado) — bebida liberada!\n\n"
+                f"✅ Cadastro de *{cadastro_existente.apelido}* reconhecido (+18 confirmado)!\n\n"
                 f"{self._resumo_carrinho(sessao)}"
             )
 
         sessao.cpf = cpf_limpo
         sessao.estado = EstadoConversa.AGUARDANDO_ANO_NASCIMENTO
-        return "✅ CPF válido e dentro do limite! Agora informe seu *ano de nascimento* (4 dígitos, ex: 1998) para confirmar maioridade:"
+        return "✅ CPF válido! Agora informe seu *ano de nascimento* (4 dígitos, ex: 1998):"
 
     def _tratar_estado_ano_nascimento(self, sessao: SessaoCliente, msg: str) -> str:
         if not re.fullmatch(r"\d{4}", msg):
@@ -2097,8 +2475,8 @@ class MadeBot:
             sessao.itens_pendentes_18.clear()
             sessao.estado = EstadoConversa.MENU
             return (
-                f"🚫 Você tem {idade} anos. Bebidas alcoólicas são proibidas para menores de 18 anos. "
-                f"Os itens +18 foram descartados!\n\n{self._resumo_carrinho(sessao)}"
+                f"🚫 Você tem {idade} anos. Bebidas alcoólicas são proibidas para menores de 18 anos.\n\n"
+                f"{self._resumo_carrinho(sessao)}"
             )
 
         sessao.maior_18_validado = True
@@ -2111,7 +2489,7 @@ class MadeBot:
     def _tratar_estado_bairro_consulta(self, sessao: SessaoCliente, msg_raw: str) -> str:
         bairro_limpo = msg_raw.strip()
         if len(bairro_limpo) < 2 or bairro_limpo.isdigit():
-            return "Por favor, informe um nome de bairro válido em Itabuna (ex: Centro, São Caetano):"
+            return "Informe um nome de bairro válido em Itabuna-BA (ex: Jorge Amado, Centro, São Caetano):"
 
         frete, bairro_fmt = calcular_frete(bairro_limpo)
         sessao.bairro = bairro_fmt
@@ -2120,14 +2498,14 @@ class MadeBot:
         if frete == 0:
             return f"🎉 Você é do bairro *{bairro_fmt}*! *FRETE GRÁTIS!* Faça seu pedido quando quiser."
         return (
-            f"🛵 Frete padrão para *{bairro_fmt}*: *R$ {frete:.2f}* "
+            f"🛵 Frete para *{bairro_fmt}*: *R$ {frete:.2f}* "
             "(ou *GRÁTIS + 5% OFF* em compras a partir de R$ 170,00!)."
         )
 
     def _tratar_estado_bairro_fechamento(self, sessao: SessaoCliente, msg_raw: str) -> str:
         bairro_limpo = msg_raw.strip()
         if len(bairro_limpo) < 2 or bairro_limpo.isdigit():
-            return "❌ Bairro inválido! Digite o nome do seu bairro em Itabuna (ex: Centro, Conceição, Lomar):"
+            return "❌ Bairro inválido! Digite o nome do seu bairro em Itabuna-BA (ex: Jorge Amado, Centro, Conceição):"
 
         frete, bairro_fmt = calcular_frete(bairro_limpo)
         sessao.bairro = bairro_fmt
@@ -2135,7 +2513,7 @@ class MadeBot:
         calculo = self._calcular_totais(sessao)
 
         if calculo["promo_ativa"]:
-            frete_txt = "GRÁTIS 🎉 (Promoção +R$ 170 ativada + 5% OFF!)"
+            frete_txt = "GRÁTIS 🎉 (Promoção +R$ 170 + 5% OFF!)"
         elif frete == 0:
             frete_txt = "GRÁTIS 🎉"
         else:
@@ -2175,29 +2553,46 @@ class MadeBot:
         sessao: SessaoCliente,
         msg: str,
     ) -> str:
-        if msg in ("1", "pix"):
+        """
+        Processa todas as formas de pagamento (Pix, Débito, Crédito, Ticket, VR, Alelo),
+        aceitando números, caixinhas '[2]', '[3]', nomes completos ou abreviações.
+        """
+        msg_limpa = re.sub(r"[\[\]\(\)\.\-:]", " ", msg)
+        msg_limpa = re.sub(r"\s+", " ", msg_limpa).strip()
+
+        # [ 1 ] Pix
+        if msg_limpa in ("1", "pix", "1 pix"):
             sessao.forma_pagamento = "Pix"
             sessao.parcelas = 1
             return self._finalizar_pedido(usuario_id, sessao)
 
-        if msg in ("2", "debito", "cartao de debito", "cartao debito"):
+        # [ 2 ] Cartão de Débito
+        if (
+            msg_limpa in ("2", "debito", "2 debito", "cartao de debito", "cartao debito", "2 cartao de debito", "2 cartao debito")
+            or ("debito" in msg_limpa and "credito" not in msg_limpa)
+        ):
             sessao.forma_pagamento = "Cartão de Débito"
             sessao.parcelas = 1
             return self._finalizar_pedido(usuario_id, sessao)
 
-        match_credito_direto = re.fullmatch(
-            r"(?:3|credito|cartao\s+(?:de\s+)?credito)(?:\s+(\d+)x?)?",
-            msg,
+        # [ 3 ] Cartão de Crédito (com detecção opcional de parcelas na mesma mensagem)
+        eh_credito = (
+            msg_limpa in ("3", "credito", "3 credito", "cartao de credito", "cartao credito", "3 cartao de credito", "3 cartao credito")
+            or ("credito" in msg_limpa and "debito" not in msg_limpa)
         )
-        if match_credito_direto:
+        if eh_credito:
             sessao.forma_pagamento = "Cartão de Crédito"
             calculo = self._calcular_totais(sessao)
             total = calculo["total_com_frete"]
             max_parcelas = calcular_max_parcelas_credito(total)
 
-            parcela_informada = match_credito_direto.group(1)
-            if parcela_informada:
-                qtd_parcelas = int(parcela_informada)
+            # Verifica se o usuário já informou a parcela junto (ex: "credito 2x" ou "3 2x")
+            match_parc_inline = re.search(r"(?:^|\s)(\d+)\s*x\b", msg_limpa)
+            if not match_parc_inline:
+                match_parc_inline = re.fullmatch(r"(?:3|credito|cartao\s+(?:de\s+)?credito)\s+(\d+)", msg_limpa)
+
+            if match_parc_inline:
+                qtd_parcelas = int(match_parc_inline.group(1))
                 if 1 <= qtd_parcelas <= max_parcelas:
                     sessao.parcelas = qtd_parcelas
                     return self._finalizar_pedido(usuario_id, sessao)
@@ -2213,32 +2608,37 @@ class MadeBot:
             sessao.estado = EstadoConversa.AGUARDANDO_PARCELAS_CREDITO
             opcoes_linhas = [
                 f"💳 *PARCELAMENTO NO CARTÃO DE CRÉDITO (Total: R$ {total:.2f})*",
-                f"• *1* — 1x de R$ {total:.2f} (à vista)",
-                f"• *2* — 2x de R$ {total / 2:.2f} sem juros",
+                f"[ 1 ] *1x* de R$ {total:.2f} _(à vista)_",
+                f"[ 2 ] *2x* de R$ {total / 2:.2f} _(sem juros)_",
             ]
             if max_parcelas == 3:
-                opcoes_linhas.append(f"• *3* — 3x de R$ {total / 3:.2f} sem juros")
-            opcoes_linhas.append(f"\nDigite o número de parcelas desejado (*1* a *{max_parcelas}*):")
+                opcoes_linhas.append(f"[ 3 ] *3x* de R$ {total / 3:.2f} _(sem juros)_")
+            opcoes_linhas.append(f"\nDigite o número de parcelas (*1* a *{max_parcelas}*):")
             return "\n".join(opcoes_linhas)
 
-        if msg in ("4", "ticket", "ticket alimentacao", "vale alimentacao"):
+        # [ 4 ] Ticket Alimentação
+        if msg_limpa in ("4", "4 ticket", "ticket", "ticket alimentacao", "vale alimentacao"):
             sessao.forma_pagamento = "Ticket Alimentação"
             sessao.parcelas = 1
             return self._finalizar_pedido(usuario_id, sessao)
 
-        if msg in ("5", "vr", "vr alimentacao", "vale refeicao"):
+        # [ 5 ] VR Alimentação
+        if msg_limpa in ("5", "5 vr", "vr", "vr alimentacao", "vale refeicao"):
             sessao.forma_pagamento = "VR Alimentação"
             sessao.parcelas = 1
             return self._finalizar_pedido(usuario_id, sessao)
 
-        if msg in ("6", "alelo"):
+        # [ 6 ] Alelo
+        if msg_limpa in ("6", "6 alelo", "alelo"):
             sessao.forma_pagamento = "Alelo"
             sessao.parcelas = 1
             return self._finalizar_pedido(usuario_id, sessao)
 
+        calculo = self._calcular_totais(sessao)
         return (
-            "❌ Forma de pagamento inválida. Escolha uma opção de *1 a 6*:\n"
-            "*1* (Pix) | *2* (Débito) | *3* (Crédito) | *4* (Ticket Alimentação) | *5* (VR Alimentação) | *6* (Alelo)"
+            "❌ Opção inválida. Escolha uma das caixinhas abaixo:\n\n"
+            f"{self._texto_formas_pagamento_caixinhas(calculo['total_com_frete'])}\n\n"
+            "Digite o *número (1 a 6)* ou o *nome* da opção desejada:"
         )
 
     def _tratar_estado_parcelas_credito(
@@ -2249,14 +2649,15 @@ class MadeBot:
     ) -> str:
         calculo = self._calcular_totais(sessao)
         max_parcelas = calcular_max_parcelas_credito(calculo["total_com_frete"])
-        match_parcela = re.fullmatch(r"(\d+)x?", msg)
+        msg_limpa = re.sub(r"[\[\]\(\)\.\-:]", " ", msg).strip()
+        match_parcela = re.fullmatch(r"(\d+)\s*x?", msg_limpa)
 
         if not match_parcela:
-            return f"❌ Opção inválida. Digite o número de parcelas de *1* a *{max_parcelas}*:"
+            return f"❌ Opção inválida. Digite o número de parcelas (*1* a *{max_parcelas}*):"
 
         qtd_parcelas = int(match_parcela.group(1))
         if qtd_parcelas < 1 or qtd_parcelas > max_parcelas:
-            return f"❌ Para este valor, o parcelamento permitido é de *1x* até *{max_parcelas}x sem juros*. Escolha novamente:"
+            return f"❌ Para este valor, o parcelamento permitido é de *1x* até *{max_parcelas}x sem juros*:"
 
         sessao.parcelas = qtd_parcelas
         return self._finalizar_pedido(usuario_id, sessao)
@@ -2279,7 +2680,7 @@ class MadeBot:
     def _tratar_estado_nome_cliente(self, sessao: SessaoCliente, msg_raw: str) -> str:
         nome_limpo = msg_raw.strip()
         if not re.fullmatch(r"[A-Za-zÀ-ÖØ-öø-ÿ\s]{2,50}", nome_limpo):
-            return "❌ Por favor, informe um nome válido (apenas letras, mínimo 2 caracteres) para registrarmos no atendimento:"
+            return "❌ Informe um nome válido (apenas letras, mínimo 2 caracteres):"
         return self._encaminhar_atendente(sessao, nome_limpo.title())
 
     # --- Roteador Principal ---
@@ -2298,7 +2699,7 @@ class MadeBot:
         if msg in ("sair", "tchau", "exit"):
             saudacao, _, _ = pegar_saudacao()
             nome_despedida = f", *{sessao.cadastro.apelido}*" if sessao.cadastro else ""
-            return f"{saudacao} Agradecemos pela preferência{nome_despedida}! Sempre que desejar, o MadeBot estará à disposição. 🙏🍔"
+            return f"{saudacao} Até logo{nome_despedida}! 🙏🍔"
 
         if msg in ("cancelar", "voltar", "menu"):
             sessao.estado = EstadoConversa.MENU
@@ -2310,6 +2711,8 @@ class MadeBot:
         estado = sessao.estado
         if estado == EstadoConversa.AGUARDANDO_DADOS_CADASTRO:
             return self._tratar_estado_dados_cadastro(sessao, msg_raw, telefone_whatsapp)
+        if estado == EstadoConversa.AGUARDANDO_NUMERO_ANOTACAO_ENDERECO:
+            return self._tratar_estado_numero_anotacao_endereco(sessao, msg_raw)
         if estado == EstadoConversa.AGUARDANDO_ACAO_POS_CADASTRO:
             return self._tratar_estado_acao_pos_cadastro(sessao, msg_raw, msg)
         if estado == EstadoConversa.AGUARDANDO_EDICAO_CADASTRO:
@@ -2348,8 +2751,10 @@ class MadeBot:
         msg_raw: str,
         msg: str,
     ) -> str:
+        msg_sem_colchetes = re.sub(r"[\[\]]", "", msg).strip()
+
         # Atalhos do Cadastro Simples e Compra Anterior
-        if msg in ("0", "cadastro", "cadastrar", "criar cadastro", "meu cadastro", "entrar", "login"):
+        if msg_sem_colchetes in ("0", "cadastro", "cadastrar", "criar cadastro", "meu cadastro", "entrar", "login"):
             return self._iniciar_fluxo_cadastro(sessao)
 
         if msg in ("editar cadastro", "alterar cadastro"):
@@ -2360,7 +2765,7 @@ class MadeBot:
 
         if msg in ("pedir de novo", "repetir pedido", "compra anterior", "ultimo pedido"):
             if not sessao.cadastro:
-                return "🪪 Informe seu CPF primeiro! Digite *0* ou *cadastro* para entrar e acessar sua compra anterior."
+                return "🪪 Informe seu CPF primeiro! Digite *0* ou *cadastro* para entrar."
             ultimo = self.db.buscar_ultimo_pedido_por_cpf(sessao.cadastro.cpf)
             if not ultimo or not ultimo.itens:
                 return "📦 Você ainda não possui compras anteriores salvas neste CPF."
@@ -2371,25 +2776,24 @@ class MadeBot:
                 ultimo,
             )
 
-        if msg in ("oi", "ola", "bom dia", "boa tarde", "boa noite", "cardapio"):
-            saudacao, _, _ = pegar_saudacao()
-            return f"{saudacao}\n\n{self.texto_menu_completo(sessao)}"
+        if msg in ("oi", "ola", "bom dia", "boa tarde", "boa noite", "cardapio", "inicio"):
+            return self.texto_boas_vindas_inicial(sessao)
 
-        if msg == "1":
+        if msg_sem_colchetes == "1":
             comidas_txt = self._formatar_lista_categoria("comida")
             return (
                 f"🍕 *COMIDAS DISPONÍVEIS:*\n{comidas_txt}\n\n"
-                "👉 Digite seu pedido com observação se quiser (ex: _1 pizza assada - sem cebola e 1 acai_):"
+                "👉 Digite seu pedido (ex: _1 pizza assada - sem cebola e 1 acai_):"
             )
 
-        if msg == "2":
+        if msg_sem_colchetes == "2":
             bebidas_txt = self._formatar_lista_categoria("bebida")
             return (
                 f"🥤 *BEBIDAS DISPONÍVEIS:*\n{bebidas_txt}\n\n"
                 "👉 Digite seu pedido (ex: _2 refrigerantes e 1 agua com gas_):"
             )
 
-        if msg in ("3", "atendente", "humano"):
+        if msg_sem_colchetes in ("3", "atendente", "humano"):
             sessao.estado = EstadoConversa.AGUARDANDO_ATENDENTE
             return "👤 Temos *Marcos*, *Priscila* ou *Camila* disponíveis. Com quem você prefere falar?"
 
@@ -2406,14 +2810,16 @@ class MadeBot:
             "vr",
             "alelo",
         ):
+            if sessao.carrinho and sessao.bairro and sessao.cpf:
+                return self._iniciar_escolha_pagamento(sessao)
             return (
-                f"{self._texto_formas_pagamento_info()}\n\n"
-                "💡 Quando quiser concluir seu pedido, digite *fechar* para selecionar a opção desejada!"
+                f"{self._texto_formas_pagamento_caixinhas()}\n\n"
+                "💡 Quando quiser concluir seu pedido, digite *fechar*!"
             )
 
         if msg in ("frete", "valor do frete", "quanto e o frete", "entrega"):
             sessao.estado = EstadoConversa.AGUARDANDO_BAIRRO_CONSULTA
-            return "🛵 Qual é o seu bairro em Itabuna? (Ex: Jorge Amado, Centro, São Caetano, Conceição, Lomar...)"
+            return "🛵 Qual é o seu bairro em Itabuna-BA? _(Jorge Amado: GRÁTIS | Demais bairros: R$ 12,00)_"
 
         if msg in ("carrinho", "pedido", "meu pedido", "resumo", "numero do pedido"):
             return self._resumo_carrinho(sessao)
@@ -2430,7 +2836,7 @@ class MadeBot:
             return self._consultar_status_geral(sessao)
 
         if msg in ("adicionar", "mais", "mais produtos", "adicionar produtos"):
-            return "🛒 Pode mandar o nome e a quantidade dos produtos que deseja adicionar (ex: _2 pizzas assadas e 1 refrigerante_)!"
+            return "🛒 Pode mandar o nome e a quantidade dos produtos que deseja adicionar!"
 
         if msg in ("limpar", "zerar", "esvaziar"):
             sessao.limpar_carrinho()
@@ -2450,7 +2856,7 @@ class MadeBot:
                 return "Seu carrinho ainda está vazio! Escolha um item do *menu* antes de confirmar."
             if not sessao.bairro:
                 sessao.estado = EstadoConversa.AGUARDANDO_BAIRRO_FECHAMENTO
-                return "📍 Para calcular o total final e despachar a entrega, qual é o seu *bairro* em Itabuna?"
+                return "📍 Para calcular o total final e despachar a entrega, qual é o seu *bairro* em Itabuna-BA?"
             if not sessao.cpf:
                 sessao.estado = EstadoConversa.AGUARDANDO_CPF_FECHAMENTO
                 return "📄 Para prosseguir com o fechamento, informe seu *CPF (11 números)*:"
@@ -2470,9 +2876,9 @@ class MadeBot:
                     if item.qtd > saldo_disponivel:
                         produto_nome = CARDAPIO[item.chave].nome
                         avisos_limite.append(
-                            f"🚫 *Limite de bebida alcoólica ({item.qtd}x {produto_nome} não adicionado):* "
-                            f"a venda é limitada a *{LIMITE_BEBIDA_ALCOOLICA_POR_CPF} unidades por compra e por CPF* "
-                            f"(você ainda pode adicionar *{saldo_disponivel} un.*)."
+                            f"🚫 *Limite de bebida alcoólica ({item.qtd}x {produto_nome}):* "
+                            f"máx. *{LIMITE_BEBIDA_ALCOOLICA_POR_CPF} un.* por compra/CPF "
+                            f"(saldo: *{saldo_disponivel} un.*)."
                         )
                         continue
 
@@ -2502,8 +2908,8 @@ class MadeBot:
                 return f"🙏 Perfeito! Vou te encaminhar para *{nome}*. Qual é o seu nome?"
 
         return (
-            "🤔 Não entendi. Digite *0* (Cadastro / Entrar com CPF), *1* (Comidas), *2* (Bebidas), "
-            "*3* (Atendente), *frete*, *pagamento*, *carrinho*, *status*, *menu* ou *sair*."
+            "🤔 Não entendi. Digite *0* (Cadastro), *1* (Comidas), *2* (Bebidas), "
+            "*3* (Atendente), *carrinho*, *fechar*, *status*, *menu* ou *sair*."
         )
 
 
@@ -2512,7 +2918,7 @@ class MadeBot:
 # ==============================================================================
 def iniciar_servidor_whatsapp(porta: int = 8000) -> None:
     """Inicia servidor HTTP nativo para receber eventos da WhatsApp Cloud API (/webhook)."""
-    bot = MadeBot()
+    bot = MadBot()
 
     class WebhookHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -2561,33 +2967,19 @@ def iniciar_servidor_whatsapp(porta: int = 8000) -> None:
             return
 
     servidor = HTTPServer(("0.0.0.0", porta), WebhookHandler)
-    status_db = "PostgreSQL Cloud conectado" if bot.db.conectado_nuvem else "Fallback local (defina DATABASE_URL)"
+    status_db = "PostgreSQL Nuvem conectado" if bot.db.conectado_nuvem else "Fallback local (defina DATABASE_URL)"
     status_wa = "Configurada" if bot.whatsapp.configurado else "Aguardando WHATSAPP_TOKEN e WHATSAPP_PHONE_NUMBER_ID"
-    print(f"🚀 MadeBot Webhook WhatsApp ativo na porta {porta} (/webhook)")
+    print(f"🚀 MadBot Webhook WhatsApp ativo na porta {porta} (/webhook)")
     print(f"☁️ Banco de Dados: {status_db}")
     print(f"📲 WhatsApp Cloud API: {status_wa}")
     servidor.serve_forever()
 
 
 def iniciar_terminal() -> None:
-    """Inicializa o cliente interativo via linha de comando com opção de cadastro logo no início."""
-    bot = MadeBot()
-    agora = datetime.now()
-    saudacao, periodo, _ = pegar_saudacao()
-    tempo = pegar_tempo_itabuna()
-    status_db = "PostgreSQL Cloud ☁️" if bot.db.conectado_nuvem else "Modo Local (defina DATABASE_URL para PostgreSQL Cloud)"
-
-    print(f"🤖 MadeBot: {saudacao}")
-    print(
-        f"🤖 MadeBot: Seja muito bem-vindo(a) à Lanchonete MadeBot! "
-        f"Agora são {agora.strftime('%H:%M')} da {periodo} e temos {tempo} em Itabuna-BA."
-    )
-    print(f"🤖 MadeBot: [Banco: {status_db}]")
-    print(
-        "🤖 MadeBot: 👉 Digite '0' ou 'cadastro' logo agora para criar seu cadastro simples "
-        "(Apelido + CPF + Data de Nascimento na mesma linha) ou entrar com seu CPF e ver sua compra anterior!"
-    )
-    print("🤖 MadeBot: Ou digite 'menu' para ver o cardápio, 'status' para acompanhar ou 'sair' para encerrar.\n")
+    """Inicializa o cliente interativo via linha de comando com tela inicial enxuta."""
+    bot = MadBot()
+    sessao_inicial = bot._obter_sessao("cliente_terminal")
+    print(f"🤖 MadBot:\n{bot.texto_boas_vindas_inicial(sessao_inicial)}\n")
 
     try:
         while True:
@@ -2596,12 +2988,12 @@ def iniciar_terminal() -> None:
                 continue
 
             resposta = bot.processar_mensagem("cliente_terminal", entrada)
-            print(f"\n🤖 MadeBot:\n{resposta}\n")
+            print(f"\n🤖 MadBot:\n{resposta}\n")
 
             if normalizar_texto(entrada) in ("sair", "tchau", "exit"):
                 break
     except (KeyboardInterrupt, EOFError):
-        print("\n\n🤖 MadeBot: Atendimento encerrado. Até a próxima! 👋")
+        print("\n\n🤖 MadBot: Atendimento encerrado. Até a próxima! 👋")
 
 
 if __name__ == "__main__":
