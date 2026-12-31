@@ -8,13 +8,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
 import hmac
 import json
 import logging
 import os
+import queue
 import re
 import sys
+import threading
+import time
 from typing import Any, Optional
 import unicodedata
 import urllib.error
@@ -1248,75 +1252,213 @@ class WhatsAppCloudAPI:
     """
     Cliente oficial para integração com a WhatsApp Cloud API (Meta).
     Configuração via variáveis de ambiente:
-      - WHATSAPP_TOKEN
+      - WHATSAPP_TOKEN (token permanente do usuário do sistema)
       - WHATSAPP_PHONE_NUMBER_ID
-      - WHATSAPP_VERIFY_TOKEN
+      - WHATSAPP_VERIFY_TOKEN (verificação do webhook)
+      - WHATSAPP_APP_SECRET (segredo do app, valida X-Hub-Signature-256)
+      - WHATSAPP_API_VERSION (opcional)
+
+    Produção (prioridade 2):
+      - assinatura do webhook validada com HMAC-SHA256;
+      - idempotência por ID da mensagem (wamid), sem processar duplicidades;
+      - status de entrega/leitura registrados em log (telefone mascarado);
+      - envio com retry e backoff em erros transitórios (429/5xx/rede);
+      - janela de atendimento de 24h e opt-in acompanhados por número;
+      - envio de template aprovado para mensagens fora da janela de 24h.
+
+    Limitação conhecida: idempotência, janela e opt-in ficam em memória do
+    processo (prioridade 4 move isso para PostgreSQL/Redis).
     """
+
+    JANELA_ATENDIMENTO_SEGUNDOS = 24 * 60 * 60
+    _MAX_IDS_PROCESSADOS = 10000
 
     def __init__(self) -> None:
         self.token = os.getenv("WHATSAPP_TOKEN", "").strip()
         self.phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip()
         self.verify_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "").strip()
+        self.app_secret = os.getenv("WHATSAPP_APP_SECRET", "").strip()
         self.api_version = os.getenv("WHATSAPP_API_VERSION", "v21.0").strip()
+        self._ids_processados: dict[str, float] = {}
+        self._ultima_mensagem_cliente: dict[str, float] = {}
+        self._opt_in: dict[str, bool] = {}
+        self._lock = threading.Lock()
 
     @property
     def configurado(self) -> bool:
         return bool(self.token and self.phone_number_id)
 
-    def enviar_mensagem_texto(self, telefone_destino: str, texto: str) -> bool:
-        """Envia uma mensagem de texto via WhatsApp Cloud API."""
+    # --- Segurança do webhook ---
+    def validar_assinatura(self, corpo_bytes: bytes, assinatura_header: str) -> bool:
+        """Valida o header X-Hub-Signature-256 (HMAC-SHA256 com o segredo do app)."""
+        if not self.app_secret or not assinatura_header:
+            return False
+        esperado = "sha256=" + hmac.new(
+            self.app_secret.encode("utf-8"), corpo_bytes, hashlib.sha256
+        ).hexdigest()
+        return hmac.compare_digest(esperado, assinatura_header.strip())
+
+    # --- Idempotência, janela de 24h e opt-in ---
+    def _ja_processada(self, wamid: str) -> bool:
+        """Marca o wamid como processado; True se já tinha sido processado."""
+        if not wamid:
+            return False
+        agora = time.time()
+        with self._lock:
+            if wamid in self._ids_processados:
+                return True
+            self._ids_processados[wamid] = agora
+            if len(self._ids_processados) > self._MAX_IDS_PROCESSADOS:
+                limite = agora - self.JANELA_ATENDIMENTO_SEGUNDOS
+                self._ids_processados = {
+                    k: v for k, v in self._ids_processados.items() if v >= limite
+                }
+            return False
+
+    def registrar_mensagem_cliente(self, wa_id: str) -> None:
+        """Abre/renova a janela de atendimento de 24h deste cliente."""
+        with self._lock:
+            self._ultima_mensagem_cliente[wa_id] = time.time()
+
+    def dentro_janela_24h(self, wa_id: str) -> bool:
+        ultima = self._ultima_mensagem_cliente.get(wa_id)
+        return bool(ultima) and (time.time() - ultima) < self.JANELA_ATENDIMENTO_SEGUNDOS
+
+    def registrar_opt_in(self, wa_id: str, aceitou: bool) -> None:
+        with self._lock:
+            self._opt_in[wa_id] = aceitou
+
+    def tem_opt_in(self, wa_id: str) -> bool:
+        return self._opt_in.get(wa_id, False)
+
+    # --- Envio para a Graph API (com retry) ---
+    def _post_graph_api(self, payload: dict[str, Any]) -> bool:
         if not self.configurado:
             logger.warning("WhatsApp API não configurada (WHATSAPP_TOKEN / WHATSAPP_PHONE_NUMBER_ID ausentes).")
             return False
-
-        destino_limpo = re.sub(r"\D", "", telefone_destino)
         url = f"https://graph.facebook.com/{self.api_version}/{self.phone_number_id}/messages"
-        payload = {
+        dados_bytes = json.dumps(payload).encode("utf-8")
+        for tentativa in range(3):
+            req = urllib.request.Request(
+                url,
+                data=dados_bytes,
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Content-Type": "application/json",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=10) as resp:
+                    return 200 <= resp.status < 300
+            except urllib.error.HTTPError as erro:
+                detalhe = erro.read().decode("utf-8", errors="ignore")[:500]
+                if erro.code == 429 or erro.code >= 500:
+                    logger.warning("WhatsApp API HTTP %s (tentativa %s/3): %s",
+                                   erro.code, tentativa + 1, detalhe)
+                else:
+                    logger.error("Erro HTTP WhatsApp API (%s): %s", erro.code, detalhe)
+                    return False
+            except urllib.error.URLError as erro:
+                logger.warning("Falha de rede WhatsApp API (tentativa %s/3): %s",
+                               tentativa + 1, erro)
+            if tentativa < 2:
+                time.sleep(2 ** tentativa)  # backoff: 1s, 2s
+        return False
+
+    def enviar_mensagem_texto(self, telefone_destino: str, texto: str) -> bool:
+        """Envia mensagem de texto livre (válida dentro da janela de 24h)."""
+        destino_limpo = re.sub(r"\D", "", telefone_destino)
+        return self._post_graph_api({
             "messaging_product": "whatsapp",
             "recipient_type": "individual",
             "to": destino_limpo,
             "type": "text",
             "text": {"preview_url": False, "body": texto},
-        }
-        dados_bytes = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            url,
-            data=dados_bytes,
-            headers={
-                "Authorization": f"Bearer {self.token}",
-                "Content-Type": "application/json",
-            },
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                return 200 <= resp.status < 300
-        except urllib.error.HTTPError as erro:
-            detalhe = erro.read().decode("utf-8", errors="ignore")
-            logger.error("Erro HTTP WhatsApp API (%s): %s", erro.code, detalhe)
-            return False
-        except urllib.error.URLError as erro:
-            logger.error("Falha de rede WhatsApp API: %s", erro)
-            return False
+        })
 
+    def enviar_template(
+        self,
+        telefone_destino: str,
+        nome_template: str,
+        idioma: str = "pt_BR",
+        parametros: Optional[list[str]] = None,
+    ) -> bool:
+        """Envia template aprovado pela Meta (necessário fora da janela de 24h)."""
+        destino_limpo = re.sub(r"\D", "", telefone_destino)
+        template: dict[str, Any] = {
+            "name": nome_template,
+            "language": {"code": idioma},
+        }
+        if parametros:
+            template["components"] = [{
+                "type": "body",
+                "parameters": [{"type": "text", "text": p} for p in parametros],
+            }]
+        return self._post_graph_api({
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": destino_limpo,
+            "type": "template",
+            "template": template,
+        })
+
+    # --- Recebimento do webhook ---
     def processar_webhook_payload(
         self,
         payload: dict[str, Any],
         bot: "MadBot",
     ) -> list[dict[str, str]]:
-        """Processa o JSON recebido do Webhook do WhatsApp e responde ao cliente."""
+        """Processa o JSON do webhook: mensagens, status e duplicidades."""
         respostas_enviadas: list[dict[str, str]] = []
 
         for entry in payload.get("entry", []):
             for change in entry.get("changes", []):
                 value = change.get("value", {})
+
+                for status in value.get("statuses", []):
+                    destino = re.sub(r"\D", "", status.get("recipient_id", ""))
+                    logger.info(
+                        "WhatsApp status=%s wamid=%s destino=***%s",
+                        status.get("status"), status.get("id"), destino[-4:],
+                    )
+                    if status.get("status") == "failed":
+                        logger.error("WhatsApp entrega falhou: %s",
+                                     json.dumps(status.get("errors", []))[:500])
+
                 for msg in value.get("messages", []):
-                    if msg.get("type") != "text":
-                        continue
                     wa_id = msg.get("from", "")
-                    corpo_texto = msg.get("text", {}).get("body", "")
-                    if not wa_id or not corpo_texto:
+                    if not wa_id:
                         continue
+                    if self._ja_processada(msg.get("id", "")):
+                        logger.info("WhatsApp mensagem duplicada ignorada: %s", msg.get("id"))
+                        continue
+                    self.registrar_mensagem_cliente(wa_id)
+
+                    tipo = msg.get("type")
+                    if tipo != "text":
+                        if tipo in ("image", "audio", "video", "document",
+                                    "location", "contacts", "sticker"):
+                            aviso = (
+                                "Recebi seu arquivo/localização, mas por enquanto "
+                                "atendo por *texto*. Digite *menu* para ver as opções! 🍔"
+                            )
+                            enviado = self.enviar_mensagem_texto(wa_id, aviso)
+                            respostas_enviadas.append({
+                                "para": wa_id, "recebido": f"[{tipo}]",
+                                "resposta": aviso, "enviado_api": str(enviado),
+                            })
+                        continue
+
+                    corpo_texto = msg.get("text", {}).get("body", "")
+                    if not corpo_texto:
+                        continue
+
+                    texto_norm = normalizar_texto(corpo_texto)
+                    if texto_norm in ("quero receber ofertas", "aceito ofertas", "opt in"):
+                        self.registrar_opt_in(wa_id, True)
+                    elif texto_norm in ("parar ofertas", "cancelar ofertas", "opt out", "sair das ofertas"):
+                        self.registrar_opt_in(wa_id, False)
 
                     resposta_bot = bot.processar_mensagem(
                         usuario_id=f"whatsapp:{wa_id}",
@@ -2989,6 +3131,7 @@ def iniciar_servidor_whatsapp(porta: int = 8000) -> None:
             ("WHATSAPP_TOKEN", bot.whatsapp.token),
             ("WHATSAPP_PHONE_NUMBER_ID", bot.whatsapp.phone_number_id),
             ("WHATSAPP_VERIFY_TOKEN", bot.whatsapp.verify_token),
+            ("WHATSAPP_APP_SECRET", bot.whatsapp.app_secret),
         )
         if not valor
     ]
@@ -2998,12 +3141,40 @@ def iniciar_servidor_whatsapp(porta: int = 8000) -> None:
             + ", ".join(faltantes)
         )
 
+    # Fila de processamento: o webhook responde 200 na hora e o bot
+    # processa em segundo plano (a Meta reenvia eventos se demorar).
+    fila_eventos: queue.Queue = queue.Queue(maxsize=1000)
+
+    def _trabalhador() -> None:
+        while True:
+            payload = fila_eventos.get()
+            try:
+                bot.whatsapp.processar_webhook_payload(payload, bot)
+            except Exception:
+                logger.exception("Erro ao processar evento do webhook WhatsApp")
+            finally:
+                fila_eventos.task_done()
+
+    threading.Thread(target=_trabalhador, daemon=True, name="webhook-worker").start()
+
     class WebhookHandler(BaseHTTPRequestHandler):
+        LIMITE_CORPO_BYTES = 1_000_000
+
+        def _responder(self, codigo: int, corpo: bytes = b"",
+                       tipo: str = "application/json; charset=utf-8") -> None:
+            self.send_response(codigo)
+            self.send_header("Content-Type", tipo)
+            self.end_headers()
+            if corpo:
+                self.wfile.write(corpo)
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/health":
+                self._responder(200, json.dumps({"status": "ok"}).encode("utf-8"))
+                return
             if parsed.path != "/webhook":
-                self.send_response(404)
-                self.end_headers()
+                self._responder(404)
                 return
 
             params = urllib.parse.parse_qs(parsed.query)
@@ -3012,41 +3183,53 @@ def iniciar_servidor_whatsapp(porta: int = 8000) -> None:
             challenge = params.get("hub.challenge", [""])[0]
 
             if mode == "subscribe" and hmac.compare_digest(token, bot.whatsapp.verify_token):
-                self.send_response(200)
-                self.send_header("Content-Type", "text/plain; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(challenge.encode("utf-8"))
+                self._responder(200, challenge.encode("utf-8"),
+                                "text/plain; charset=utf-8")
             else:
-                self.send_response(403)
-                self.end_headers()
+                self._responder(403)
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
             if parsed.path != "/webhook":
-                self.send_response(404)
-                self.end_headers()
+                self._responder(404)
                 return
 
-            content_len = int(self.headers.get("Content-Length", 0))
+            try:
+                content_len = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                self._responder(400)
+                return
+            if content_len < 0 or content_len > self.LIMITE_CORPO_BYTES:
+                self._responder(413)
+                return
+
             body_bytes = self.rfile.read(content_len)
+            assinatura = self.headers.get("X-Hub-Signature-256", "")
+            if not bot.whatsapp.validar_assinatura(body_bytes, assinatura):
+                logger.warning("Webhook rejeitado: assinatura inválida")
+                self._responder(403)
+                return
+
             try:
                 payload = json.loads(body_bytes.decode("utf-8"))
-                resultados = bot.whatsapp.processar_webhook_payload(payload, bot)
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.end_headers()
-                self.wfile.write(json.dumps({"status": "ok", "processados": len(resultados)}).encode("utf-8"))
-            except Exception as erro:
-                logger.exception("Erro ao processar Webhook WhatsApp: %s", erro)
-                self.send_response(500)
-                self.end_headers()
+            except (ValueError, UnicodeDecodeError):
+                self._responder(400)
+                return
+
+            try:
+                fila_eventos.put_nowait(payload)
+            except queue.Full:
+                logger.error("Fila do webhook cheia; evento descartado")
+                self._responder(503)
+                return
+            self._responder(200, json.dumps({"status": "ok"}).encode("utf-8"))
 
         def log_message(self, format: str, *args: Any) -> None:
             return
 
-    servidor = HTTPServer(("0.0.0.0", porta), WebhookHandler)
+    servidor = ThreadingHTTPServer(("0.0.0.0", porta), WebhookHandler)
     status_db = "PostgreSQL Nuvem conectado" if bot.db.conectado_nuvem else "Fallback local (defina DATABASE_URL)"
-    status_wa = "Configurada" if bot.whatsapp.configurado else "Aguardando WHATSAPP_TOKEN e WHATSAPP_PHONE_NUMBER_ID"
+    status_wa = "Configurada (assinatura do webhook ativa)"
     print(f"🚀 MadBot Webhook WhatsApp ativo na porta {porta} (/webhook)")
     print(f"☁️ Banco de Dados: {status_db}")
     print(f"📲 WhatsApp Cloud API: {status_wa}")
