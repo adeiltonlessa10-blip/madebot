@@ -111,8 +111,10 @@ Testes do webhook: `python3 -m unittest discover -s tests -v`
   centavos, sem erro de arredondamento de `float`.
 - **Migrações:** arquivos em `migrations/` (o bot também cria/atualiza as
   tabelas automaticamente ao conectar).
-- **Testes e CI:** 17 testes (`python3 -m unittest discover -s tests -v`) e
-  GitHub Actions rodando lint + testes a cada push/PR.
+- **Testes e CI:** 17 testes (`python3 -m unittest discover -s tests -v`).
+  O modelo de CI está em `docs/github-actions-ci.yml`: mova para
+  `.github/workflows/ci.yml` no GitHub para rodar lint + testes a cada push/PR
+  (o aplicativo do Muse não tem permissão para criar workflows).
 - **Painel administrativo:** `GET /admin` (página) e `GET /admin/pedidos`
   (JSON) protegidos por `ADMIN_PANEL_TOKEN` no header
   `Authorization: Bearer ...`; `POST /admin/pedidos/status` com
