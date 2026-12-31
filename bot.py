@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, HTTPServer
+import hmac
 import json
 import logging
 import os
@@ -278,7 +279,10 @@ FRETE_TAXA_FIXA_DEMAIS_BAIRROS: float = 12.00
 LIMITE_BEBIDA_ALCOOLICA_POR_CPF: int = 2
 LIMITE_CREDITO_2X: float = 80.00
 LIMITE_CREDITO_3X: float = 140.00
-CHAVE_PIX_LANCHONETE: str = "pix@lanchonetemadbot.com.br"
+# Chave Pix configurada SOMENTE por variavel de ambiente (PIX_KEY).
+# Sem PIX_KEY definida, o bloco Pix informa indisponibilidade em vez de
+# expor uma chave fixa no codigo-fonte publico.
+CHAVE_PIX_LANCHONETE: str = os.getenv("PIX_KEY", "").strip()
 
 # Todos os bairros oficiais e populares de Itabuna-BA:
 # Regra: APENAS Jorge Amado possui frete grátis (R$ 0,00); todos os outros = R$ 12,00.
@@ -394,6 +398,28 @@ def formatar_cpf(cpf_limpo: str) -> str:
     if len(digitos) != 11:
         return cpf_limpo
     return f"{digitos[:3]}.{digitos[3:6]}.{digitos[6:9]}-{digitos[9:]}"
+
+
+def mascarar_cpf(cpf_limpo: str) -> str:
+    """Mascara o CPF para exibicao (ex.: ***.456.789-**), sem expor o numero completo."""
+    digitos = re.sub(r"\D", "", cpf_limpo or "")
+    if len(digitos) != 11:
+        return "***.***.***-**"
+    return f"***.{digitos[3:6]}.{digitos[6:9]}-**"
+
+
+def _normalizar_telefone(telefone: Optional[str]) -> str:
+    """Normaliza telefone brasileiro para DDD + numero (remove +55 quando presente)."""
+    digitos = re.sub(r"\D", "", telefone or "")
+    if len(digitos) > 11 and digitos.startswith("55"):
+        digitos = digitos[2:]
+    return digitos
+
+
+def telefones_iguais(a: Optional[str], b: Optional[str]) -> bool:
+    """True somente se ambos os telefones existem e sao o mesmo numero."""
+    na, nb = _normalizar_telefone(a), _normalizar_telefone(b)
+    return bool(na) and bool(nb) and na == nb
 
 
 def formatar_cep(cep_limpo: str) -> str:
@@ -604,6 +630,12 @@ def calcular_max_parcelas_credito(valor_total: float) -> int:
 
 def gerar_bloco_qrcode_pix(id_pedido: str, valor_total: float) -> str:
     """Gera representação visual de QR Code Pix e payload Copia e Cola EMVCo."""
+    if not CHAVE_PIX_LANCHONETE:
+        return (
+            "⚠️ *Pix temporariamente indisponível:* a chave Pix da loja ainda não foi "
+            "configurada (variável de ambiente PIX_KEY). Escolha outra forma de "
+            "pagamento ou fale com um atendente.\n"
+        )
     txid = re.sub(r"[^A-Za-z0-9]", "", id_pedido) or "PEDIDO"
     valor_fmt = f"{valor_total:.2f}"
     nome_loja = "LANCHONETE MADBOT"
@@ -646,7 +678,7 @@ def gerar_bloco_qrcode_pix(id_pedido: str, valor_total: float) -> str:
     return (
         "📲 *PAGAMENTO VIA PIX — QR CODE GERADO:*\n"
         f"{qr_ascii}\n"
-        f"• *Chave Pix (E-mail):* `{CHAVE_PIX_LANCHONETE}`\n"
+        f"• *Chave Pix:* `{CHAVE_PIX_LANCHONETE}`\n"
         f"• *Valor exato:* R$ {valor_total:.2f}\n"
         f"• *Pix Copia e Cola:*\n`{codigo_copia_cola}`\n"
     )
@@ -763,12 +795,11 @@ def extrair_itens_com_obs(texto_original: str) -> list[ItemExtraido]:
 # ==============================================================================
 # CAMADA 3: REPOSITÓRIO DE PERSISTÊNCIA EM NUVEM (POSTGRESQL)
 # ==============================================================================
-# Defina aqui a URL do seu PostgreSQL em Nuvem (Neon, Supabase, Render, Railway, AWS RDS)
-# ou exporte a variável de ambiente DATABASE_URL / POSTGRES_CLOUD_URL:
+# A URL do PostgreSQL vem SOMENTE de variavel de ambiente
+# (DATABASE_URL ou POSTGRES_CLOUD_URL). Nunca cole credenciais neste arquivo:
+# o repositorio e publico. Sem a variavel, o bot usa o fallback em memoria.
 POSTGRES_CLOUD_URL: str = (
-    os.getenv("DATABASE_URL")
-    or os.getenv("POSTGRES_CLOUD_URL")
-    or "postgresql://madbot_user:madbot_pass@seu-host-nuvem.neon.tech:5432/madbot_db?sslmode=require"
+    os.getenv("DATABASE_URL") or os.getenv("POSTGRES_CLOUD_URL") or ""
 ).strip()
 
 
@@ -791,8 +822,7 @@ class RepositorioPostgres:
         self._mem_pedidos: list[dict[str, Any]] = []
 
         self._detectar_driver()
-        url_eh_placeholder = "seu-host-nuvem.neon.tech" in self.database_url
-        if self.database_url and not url_eh_placeholder and self._driver_mod:
+        if self.database_url and self._driver_mod:
             try:
                 self._inicializar_schema()
                 self.conectado_nuvem = True
@@ -1226,7 +1256,7 @@ class WhatsAppCloudAPI:
     def __init__(self) -> None:
         self.token = os.getenv("WHATSAPP_TOKEN", "").strip()
         self.phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip()
-        self.verify_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "madbot_verify_2026").strip()
+        self.verify_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "").strip()
         self.api_version = os.getenv("WHATSAPP_API_VERSION", "v21.0").strip()
 
     @property
@@ -1578,7 +1608,7 @@ class MadBot:
             cad = sessao.cadastro
             end_curto = cad.formatar_endereco_completo() if cad.cep else "CEP não informado"
             return (
-                f"👤 *Cadastro:* *{cad.apelido}* (`{formatar_cpf(cad.cpf)}`)\n"
+                f"👤 *Cadastro:* *{cad.apelido}* (`{mascarar_cpf(cad.cpf)}`)\n"
                 f"📍 *Entrega:* {end_curto}\n"
                 "   ↳ _editar cadastro_ | _remover cadastro_\n\n"
             )
@@ -1661,7 +1691,7 @@ class MadBot:
             f"{titulo_status}\n",
             "🪪 *DADOS DO CADASTRO:*",
             f"• Apelido: *{cad.apelido}*",
-            f"• CPF: `{formatar_cpf(cad.cpf)}`",
+            f"• CPF: `{mascarar_cpf(cad.cpf)}`",
             f"• Nascimento: *{cad.data_nascimento}* ({idade} anos — {faixa_txt})",
             f"• Endereço: *{cad.formatar_endereco_completo()}*",
             f"• Banco: _{banco_txt}_\n",
@@ -1736,7 +1766,7 @@ class MadBot:
 
         if sessao.cadastro:
             linhas.append(
-                f"🪪 *Cliente:* *{sessao.cadastro.apelido}* (`{formatar_cpf(sessao.cadastro.cpf)}`)\n"
+                f"🪪 *Cliente:* *{sessao.cadastro.apelido}* (`{mascarar_cpf(sessao.cadastro.cpf)}`)\n"
             )
 
         if sessao.ultimo_pedido_finalizado:
@@ -1959,7 +1989,7 @@ class MadBot:
                 "subtotal": sub,
             })
 
-        cpf_formatado = formatar_cpf(cpf_cliente)
+        cpf_formatado = mascarar_cpf(cpf_cliente)
 
         payload_pedido = {
             "id_pedido": num_pedido,
@@ -2082,7 +2112,7 @@ class MadBot:
             "Digite **na mesma linha**:\n"
             "👉 *Como quer ser chamado(a)* + *CPF* + *Data de Nascimento* + *CEP*\n"
             "📌 Exemplo: `João Silva 12345678901 15/05/1995 45600-080`\n\n"
-            "💡 _Já tem cadastro? Digite apenas o seu **CPF** para carregar seus dados e pedido anterior._"
+            "💡 _Já tem cadastro neste número? Digite apenas o seu **CPF** para carregar seus dados._"
         )
 
     def _tratar_estado_dados_cadastro(
@@ -2102,22 +2132,24 @@ class MadBot:
             cliente_existente = self.db.buscar_cliente_por_cpf(apenas_digitos)
             if not cliente_existente:
                 return (
-                    f"🔍 Cadastro não encontrado para `{formatar_cpf(apenas_digitos)}`.\n"
+                    f"🔍 Cadastro não encontrado para `{mascarar_cpf(apenas_digitos)}`.\n"
                     "Digite **na mesma linha**: *Apelido + CPF + Data de Nascimento + CEP*\n"
                     "📌 Exemplo: `Maria Souza 12345678901 20/08/1992 45600-080`"
                 )
 
-            if telefone_whatsapp and not cliente_existente.telefone_whatsapp:
-                cliente_existente = self.db.salvar_ou_atualizar_cliente(
-                    cpf=cliente_existente.cpf,
-                    apelido=cliente_existente.apelido,
-                    data_nascimento=cliente_existente.data_nascimento,
-                    cep=cliente_existente.cep,
-                    logradouro=cliente_existente.logradouro,
-                    bairro=cliente_existente.bairro,
-                    numero_casa=cliente_existente.numero_casa,
-                    anotacao_entrega=cliente_existente.anotacao_entrega,
-                    telefone_whatsapp=telefone_whatsapp,
+            # Seguranca: CPF sozinho nao e senha. O login rapido so carrega o
+            # cadastro se a mensagem vier do MESMO numero de WhatsApp vinculado.
+            if not telefones_iguais(telefone_whatsapp, cliente_existente.telefone_whatsapp):
+                if cliente_existente.telefone_whatsapp:
+                    return (
+                        "🔒 Por segurança, este cadastro só pode ser acessado pelo "
+                        "número de WhatsApp já vinculado a ele.\n"
+                        "Se você trocou de número, fale com um atendente para atualizar o cadastro."
+                    )
+                return (
+                    "🔒 Por segurança, o CPF sozinho não libera o cadastro.\n"
+                    "Para vincular este número ao seu cadastro, envie na mesma linha: "
+                    "*Apelido + CPF + Data de Nascimento + CEP* exatamente como no cadastro."
                 )
 
             ultimo_pedido = self._vincular_cliente_na_sessao(sessao, cliente_existente)
@@ -2136,6 +2168,30 @@ class MadBot:
                 "📌 `Apelido + CPF + Data de Nascimento + CEP`\n"
                 "Exemplo: `Carlos Lima 12345678901 10/04/1990 45600-080`"
             )
+
+        # Seguranca: se ja existe cadastro para este CPF, so permite atualizar/
+        # vincular numero quando (a) a mensagem vem do numero ja vinculado, ou
+        # (b) nascimento + CEP conferem com o cadastro (vinculo inicial).
+        cadastro_previo = self.db.buscar_cliente_por_cpf(cpf_limpo)
+        if cadastro_previo:
+            mesmo_numero = telefones_iguais(
+                telefone_whatsapp, cadastro_previo.telefone_whatsapp
+            )
+            dados_conferem = (
+                cadastro_previo.data_nascimento == data_nasc
+                and re.sub(r"\D", "", cadastro_previo.cep or "") == cep_limpo
+            )
+            if cadastro_previo.telefone_whatsapp and not mesmo_numero:
+                return (
+                    "🔒 Este CPF já possui cadastro vinculado a outro número de WhatsApp.\n"
+                    "Por segurança, ele não pode ser alterado por aqui. "
+                    "Fale com um atendente se você trocou de número."
+                )
+            if not mesmo_numero and not dados_conferem:
+                return (
+                    "🔒 Já existe um cadastro para este CPF e os dados informados não conferem.\n"
+                    "Confira apelido, data de nascimento e CEP do cadastro ou fale com um atendente."
+                )
 
         info_cep = consultar_cep_localizacao(cep_limpo)
         cliente_parcial = self.db.salvar_ou_atualizar_cliente(
@@ -2280,7 +2336,7 @@ class MadBot:
         sessao.estado = EstadoConversa.AGUARDANDO_EDICAO_CADASTRO
         cad = sessao.cadastro
         return (
-            f"✏️ *EDITAR CADASTRO (CPF: `{formatar_cpf(cad.cpf)}`)*\n"
+            f"✏️ *EDITAR CADASTRO (CPF: `{mascarar_cpf(cad.cpf)}`)*\n"
             f"• Atual: *{cad.apelido}* | Nasc.: *{cad.data_nascimento}* | CEP: *{formatar_cep(cad.cep)}*\n"
             f"• Endereço: *{cad.formatar_endereco_completo()}*\n\n"
             "Digite os novos dados na mesma linha (Apelido, Data DD/MM/AAAA e/ou CEP 00000-000):\n"
@@ -2361,7 +2417,7 @@ class MadBot:
         sessao.estado = EstadoConversa.AGUARDANDO_CONFIRMACAO_REMOCAO_CADASTRO
         return (
             f"⚠️ Remover permanentemente o cadastro de *{sessao.cadastro.apelido}* "
-            f"(CPF: `{formatar_cpf(sessao.cadastro.cpf)}`)?\n"
+            f"(CPF: `{mascarar_cpf(sessao.cadastro.cpf)}`)?\n"
             "Digite *sim* para confirmar ou *nao* para cancelar:"
         )
 
@@ -2372,7 +2428,7 @@ class MadBot:
     ) -> str:
         if msg in ("sim", "confirmar", "excluir", "remover"):
             if sessao.cadastro:
-                cpf_removido = formatar_cpf(sessao.cadastro.cpf)
+                cpf_removido = mascarar_cpf(sessao.cadastro.cpf)
                 self.db.remover_cliente(sessao.cadastro.cpf)
                 sessao.desvincular_cadastro()
                 sessao.estado = EstadoConversa.MENU
@@ -2419,7 +2475,9 @@ class MadBot:
         self._adicionar_item_carrinho(sessao, chave_agua, pendencia.qtd, pendencia.obs)
         return self._proximo_passo_pos_adicao(sessao)
 
-    def _tratar_estado_cpf_18(self, sessao: SessaoCliente, msg_raw: str) -> str:
+    def _tratar_estado_cpf_18(
+        self, sessao: SessaoCliente, msg_raw: str, telefone_whatsapp: Optional[str] = None
+    ) -> str:
         cpf_limpo = re.sub(r"\D", "", msg_raw)
         if not validar_cpf(cpf_limpo):
             return "❌ CPF inválido! Digite um CPF válido com 11 números (ex: 12345678901) ou *cancelar*."
@@ -2439,7 +2497,9 @@ class MadBot:
             )
             return f"{aviso_cota}\n\n{self._resumo_carrinho(sessao)}"
 
-        if cadastro_existente:
+        if cadastro_existente and telefones_iguais(
+            telefone_whatsapp, cadastro_existente.telefone_whatsapp
+        ):
             self._vincular_cliente_na_sessao(sessao, cadastro_existente)
             if not sessao.maior_18_validado:
                 sessao.itens_pendentes_18.clear()
@@ -2531,13 +2591,17 @@ class MadBot:
             f"{self._iniciar_escolha_pagamento(sessao)}"
         )
 
-    def _tratar_estado_cpf_fechamento(self, sessao: SessaoCliente, msg_raw: str) -> str:
+    def _tratar_estado_cpf_fechamento(
+        self, sessao: SessaoCliente, msg_raw: str, telefone_whatsapp: Optional[str] = None
+    ) -> str:
         cpf_limpo = re.sub(r"\D", "", msg_raw)
         if not validar_cpf(cpf_limpo):
             return "❌ CPF inválido! Informe os 11 números de um CPF válido para continuar:"
 
         cadastro_existente = self.db.buscar_cliente_por_cpf(cpf_limpo)
-        if cadastro_existente:
+        if cadastro_existente and telefones_iguais(
+            telefone_whatsapp, cadastro_existente.telefone_whatsapp
+        ):
             self._vincular_cliente_na_sessao(sessao, cadastro_existente)
             return (
                 f"✅ Cadastro de *{cadastro_existente.apelido}* reconhecido!\n\n"
@@ -2724,7 +2788,7 @@ class MadBot:
         if estado == EstadoConversa.AGUARDANDO_ESCOLHA_AGUA:
             return self._tratar_estado_escolha_agua(sessao, msg)
         if estado == EstadoConversa.AGUARDANDO_CPF_18:
-            return self._tratar_estado_cpf_18(sessao, msg_raw)
+            return self._tratar_estado_cpf_18(sessao, msg_raw, telefone_whatsapp)
         if estado == EstadoConversa.AGUARDANDO_ANO_NASCIMENTO:
             return self._tratar_estado_ano_nascimento(sessao, msg)
         if estado == EstadoConversa.AGUARDANDO_BAIRRO_CONSULTA:
@@ -2732,7 +2796,7 @@ class MadBot:
         if estado == EstadoConversa.AGUARDANDO_BAIRRO_FECHAMENTO:
             return self._tratar_estado_bairro_fechamento(sessao, msg_raw)
         if estado == EstadoConversa.AGUARDANDO_CPF_FECHAMENTO:
-            return self._tratar_estado_cpf_fechamento(sessao, msg_raw)
+            return self._tratar_estado_cpf_fechamento(sessao, msg_raw, telefone_whatsapp)
         if estado == EstadoConversa.AGUARDANDO_FORMA_PAGAMENTO:
             return self._tratar_estado_forma_pagamento(usuario_id, sessao, msg)
         if estado == EstadoConversa.AGUARDANDO_PARCELAS_CREDITO:
@@ -2919,6 +2983,20 @@ class MadBot:
 def iniciar_servidor_whatsapp(porta: int = 8000) -> None:
     """Inicia servidor HTTP nativo para receber eventos da WhatsApp Cloud API (/webhook)."""
     bot = MadBot()
+    faltantes = [
+        nome
+        for nome, valor in (
+            ("WHATSAPP_TOKEN", bot.whatsapp.token),
+            ("WHATSAPP_PHONE_NUMBER_ID", bot.whatsapp.phone_number_id),
+            ("WHATSAPP_VERIFY_TOKEN", bot.whatsapp.verify_token),
+        )
+        if not valor
+    ]
+    if faltantes:
+        raise RuntimeError(
+            "Configuração do WhatsApp incompleta. Defina as variáveis de ambiente: "
+            + ", ".join(faltantes)
+        )
 
     class WebhookHandler(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -2933,7 +3011,7 @@ def iniciar_servidor_whatsapp(porta: int = 8000) -> None:
             token = params.get("hub.verify_token", [""])[0]
             challenge = params.get("hub.challenge", [""])[0]
 
-            if mode == "subscribe" and token == bot.whatsapp.verify_token:
+            if mode == "subscribe" and hmac.compare_digest(token, bot.whatsapp.verify_token):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 self.end_headers()
