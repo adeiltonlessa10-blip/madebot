@@ -1,3 +1,4 @@
-# MadeBot - sem dependencias externas
-# Usa apenas bibliotecas que ja vem dentro do Python 3:
-# json, re, unicodedata, urllib.request, datetime.
+# MadeBot
+# O bot usa apenas a biblioteca padrao do Python 3, exceto o driver
+# PostgreSQL opcional abaixo (sem ele, o bot opera com fallback em memoria).
+psycopg[binary]>=3.2,<4
