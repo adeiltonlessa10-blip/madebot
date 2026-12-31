@@ -33,6 +33,8 @@ as variáveis no provedor de nuvem) e preencha:
 | `WHATSAPP_APP_SECRET` | Segredo do app da Meta (valida a assinatura do webhook) |
 | `WHATSAPP_API_VERSION` | Versão da Graph API (padrão `v21.0`) |
 | `PIX_KEY` | Chave Pix da loja |
+| `ADMIN_WHATSAPP_NUMBERS` | Números da equipe autorizados a comandar o bot |
+| `ATENDENTES_WHATSAPP` | `Marcos:5573...,Priscila:5573...,Camila:5573...` |
 | `DATABASE_URL` | PostgreSQL em nuvem (opcional; sem ela, fallback em memória) |
 | `PORT` | Porta do webhook (padrão `8000`) |
 
@@ -75,6 +77,26 @@ Testes do webhook: `python3 -m unittest discover -s tests -v`
 > ⚠️ O verify token que estava fixo no código em versões anteriores deve ser
 > considerado comprometido (repositório público): gere um novo e cadastre-o
 > na Meta e na variável de ambiente.
+
+## Experiência do cliente e operação da equipe
+
+- **Botões e listas:** menu principal, escolha de pizza/água, ações pós-cadastro
+  e confirmação de remoção usam botões; formas de pagamento usam lista
+  interativa. O pedido em texto livre continua funcionando.
+- **Pix de verdade:** payload Copia e Cola com CRC16 válido e imagem PNG do
+  QR Code enviada pelo WhatsApp. Pedido Pix nasce como
+  `aguardando_pagamento` e só é confirmado pela equipe ao cair o pagamento.
+- **Status reais:** `aguardando_pagamento → recebido → em_preparo →
+  saiu_para_entrega → entregue` (ou `cancelado`). A equipe avança pelo
+  WhatsApp: `admin status #1001 preparo` (também `recebido`, `saiu`,
+  `entregue`, `cancelado`). O cliente é avisado na hora — por texto dentro
+  da janela de 24h ou pelo template `status_pedido` fora dela.
+- **Atendente de verdade:** com `ATENDENTES_WHATSAPP` configurado, o atendente
+  é avisado no WhatsApp e as mensagens do cliente são encaminhadas para ele.
+  O atendente responde com `@5573999999999 sua mensagem` e encerra com
+  `encerrar @5573999999999`; o cliente volta ao robô com `voltar ao bot`.
+- **Localização:** o cliente pode enviar a localização pelo WhatsApp; o bot
+  guarda e pede o bairro para calcular o frete.
 
 ## Segurança e privacidade
 
