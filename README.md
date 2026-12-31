@@ -98,6 +98,26 @@ Testes do webhook: `python3 -m unittest discover -s tests -v`
 - **Localização:** o cliente pode enviar a localização pelo WhatsApp; o bot
   guarda e pede o bairro para calcular o frete.
 
+## Robustez e manutenção
+
+- **Módulos:** `madebot/pix.py` (payload/CRC/QR), `madebot/status.py`
+  (status do pedido) e `madebot/dinheiro.py` (Decimal) extraídos do
+  `bot.py`, que mantém a API pública.
+- **Sessões persistentes:** carrinho, cadastro, estado da conversa,
+  contadores, idempotência do webhook, janela de 24h e opt-in são salvos
+  no PostgreSQL (tabelas `sessoes` e `estado_bot`) e sobrevivem a reinício
+  do servidor. Sem `DATABASE_URL`, usa memória (só para demonstração).
+- **Dinheiro exato:** totais, desconto e frete calculados com `Decimal` em
+  centavos, sem erro de arredondamento de `float`.
+- **Migrações:** arquivos em `migrations/` (o bot também cria/atualiza as
+  tabelas automaticamente ao conectar).
+- **Testes e CI:** 17 testes (`python3 -m unittest discover -s tests -v`) e
+  GitHub Actions rodando lint + testes a cada push/PR.
+- **Painel administrativo:** `GET /admin` (página) e `GET /admin/pedidos`
+  (JSON) protegidos por `ADMIN_PANEL_TOKEN` no header
+  `Authorization: Bearer ...`; `POST /admin/pedidos/status` com
+  `{"id_pedido": "#1001", "status": "preparo"}` atualiza e avisa o cliente.
+
 ## Segurança e privacidade
 
 - O cadastro do cliente é vinculado ao número de WhatsApp: o CPF sozinho
