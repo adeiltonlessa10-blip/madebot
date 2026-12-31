@@ -10,6 +10,7 @@ from datetime import date, datetime
 from enum import Enum
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hashlib
+import io
 import hmac
 import json
 import logging
@@ -135,6 +136,7 @@ class PedidoFinalizado:
     endereco_entrega: str = ""
     itens: list[ItemCarrinho] = field(default_factory=list)
     criado_em: Optional[str] = None
+    status: str = "recebido"
 
 
 @dataclass
@@ -157,6 +159,12 @@ class SessaoCliente:
     atendente_escolhido: Optional[str] = None
     protocolo_atendimento: Optional[str] = None
     posicao_fila: Optional[int] = None
+    telefone_whatsapp: Optional[str] = None
+    pix_pendente: Optional[tuple[str, float]] = None
+    atendimento_humano_ativo: bool = False
+    atendente_numero: Optional[str] = None
+    nome_cliente_atendimento: Optional[str] = None
+    localizacao: Optional[dict[str, Any]] = None
 
     def limpar_carrinho(self) -> None:
         """Reseta todos os dados do pedido em andamento, preservando cadastro e histórico."""
@@ -379,6 +387,56 @@ ATENDENTES: dict[str, str] = {
     "priscila": "Priscila",
     "camila": "Camila",
 }
+
+# Status reais do pedido (prioridade 3). A equipe avanca o status pelo
+# WhatsApp: "admin status #1001 em_preparo" (numeros em ADMIN_WHATSAPP_NUMBERS
+# ou ATENDENTES_WHATSAPP).
+STATUS_PEDIDO: dict[str, str] = {
+    "aguardando_pagamento": "Aguardando pagamento ⏳",
+    "recebido": "Recebido ✅",
+    "em_preparo": "Em preparo 👨‍🍳",
+    "saiu_para_entrega": "Saiu para entrega 🛵",
+    "entregue": "Entregue 🎉",
+    "cancelado": "Cancelado ❌",
+}
+_ALIASES_STATUS: dict[str, str] = {
+    "aguardando": "aguardando_pagamento",
+    "pagamento": "aguardando_pagamento",
+    "recebido": "recebido",
+    "confirmado": "recebido",
+    "preparo": "em_preparo",
+    "em_preparo": "em_preparo",
+    "preparando": "em_preparo",
+    "saiu": "saiu_para_entrega",
+    "entrega": "saiu_para_entrega",
+    "saiu_para_entrega": "saiu_para_entrega",
+    "entregue": "entregue",
+    "cancelado": "cancelado",
+    "cancelar": "cancelado",
+}
+
+
+def numeros_atendentes() -> dict[str, str]:
+    """ATENDENTES_WHATSAPP='Marcos:5573999999999,Priscila:5573888888888'."""
+    resultado: dict[str, str] = {}
+    for parte in os.getenv("ATENDENTES_WHATSAPP", "").split(","):
+        if ":" in parte:
+            nome, numero = parte.split(":", 1)
+            numero_limpo = re.sub(r"\D", "", numero)
+            if nome.strip() and numero_limpo:
+                resultado[normalizar_texto(nome)] = numero_limpo
+    return resultado
+
+
+def numeros_equipe() -> set[str]:
+    """Numeros autorizados a comandar o bot (admins + atendentes)."""
+    numeros = {
+        re.sub(r"\D", "", n)
+        for n in os.getenv("ADMIN_WHATSAPP_NUMBERS", "").split(",")
+        if re.sub(r"\D", "", n)
+    }
+    numeros.update(numeros_atendentes().values())
+    return numeros
 
 NOME_ENTREGADOR: str = "Entregador C. Rápida"
 PLACAS_FICTICIAS: dict[str, list[str]] = {
@@ -632,59 +690,69 @@ def calcular_max_parcelas_credito(valor_total: float) -> int:
     return 1
 
 
+def crc16_ccitt(dados: str) -> str:
+    """CRC16-CCITT (0xFFFF) exigido no payload Pix EMVCo."""
+    crc = 0xFFFF
+    for byte in dados.encode("utf-8"):
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return f"{crc:04X}"
+
+
+def gerar_payload_pix(id_pedido: str, valor_total: float) -> str:
+    """Payload Pix Copia e Cola (EMVCo) com CRC16 valido."""
+    txid = re.sub(r"[^A-Za-z0-9]", "", id_pedido)[:25] or "PEDIDO"
+    valor_fmt = f"{valor_total:.2f}"
+    nome_loja = "LANCHONETE MADBOT"
+    cidade_loja = "ITABUNA"
+    merchant_account = f"0014BR.GOV.BCB.PIX01{len(CHAVE_PIX_LANCHONETE):02d}{CHAVE_PIX_LANCHONETE}"
+    campo_txid = f"05{len(txid):02d}{txid}"
+    sem_crc = (
+        "000201"
+        f"26{len(merchant_account):02d}{merchant_account}"
+        "52040000"
+        "5303986"
+        f"54{len(valor_fmt):02d}{valor_fmt}"
+        "5802BR"
+        f"59{len(nome_loja):02d}{nome_loja}"
+        f"60{len(cidade_loja):02d}{cidade_loja}"
+        f"62{len(campo_txid):02d}{campo_txid}"
+        "6304"
+    )
+    return sem_crc + crc16_ccitt(sem_crc)
+
+
+def gerar_qrcode_pix_png(id_pedido: str, valor_total: float) -> Optional[bytes]:
+    """Imagem PNG real do QR Code Pix (requer o pacote qrcode[pil])."""
+    if not CHAVE_PIX_LANCHONETE:
+        return None
+    try:
+        import qrcode  # type: ignore
+    except ImportError:
+        logger.warning("Pacote qrcode nao instalado; QR Pix em imagem indisponivel")
+        return None
+    imagem = qrcode.make(gerar_payload_pix(id_pedido, valor_total))
+    buffer = io.BytesIO()
+    imagem.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 def gerar_bloco_qrcode_pix(id_pedido: str, valor_total: float) -> str:
-    """Gera representação visual de QR Code Pix e payload Copia e Cola EMVCo."""
+    """Bloco de texto do Pix; a imagem do QR vai separada pelo WhatsApp."""
     if not CHAVE_PIX_LANCHONETE:
         return (
             "⚠️ *Pix temporariamente indisponível:* a chave Pix da loja ainda não foi "
             "configurada (variável de ambiente PIX_KEY). Escolha outra forma de "
             "pagamento ou fale com um atendente.\n"
         )
-    txid = re.sub(r"[^A-Za-z0-9]", "", id_pedido) or "PEDIDO"
-    valor_fmt = f"{valor_total:.2f}"
-    nome_loja = "LANCHONETE MADBOT"
-    cidade_loja = "ITABUNA"
-
-    campo_gui = "0014BR.GOV.BCB.PIX"
-    campo_chave = f"01{len(CHAVE_PIX_LANCHONETE):02d}{CHAVE_PIX_LANCHONETE}"
-    merchant_account = f"{campo_gui}{campo_chave}"
-    campo_txid = f"05{len(txid):02d}{txid}"
-
-    codigo_copia_cola = (
-        f"000201"
-        f"26{len(merchant_account):02d}{merchant_account}"
-        f"52040000"
-        f"5303986"
-        f"54{len(valor_fmt):02d}{valor_fmt}"
-        f"5802BR"
-        f"59{len(nome_loja):02d}{nome_loja}"
-        f"60{len(cidade_loja):02d}{cidade_loja}"
-        f"62{len(campo_txid):02d}{campo_txid}"
-        f"6304A1B2"
-    )
-
-    qr_ascii = (
-        "  ██████████████  ██  ██████████████\n"
-        "  ██          ██      ██          ██\n"
-        "  ██  ██████  ██  ██  ██  ██████  ██\n"
-        "  ██  ██████  ██      ██  ██████  ██\n"
-        "  ██          ██  ██  ██          ██\n"
-        "  ██████████████  ██  ██████████████\n"
-        "                  ██                \n"
-        "  ████  ██████  ████  ██████  ██████\n"
-        "  ██  ██    ██████  ██    ██  ██    \n"
-        "  ██████████████  ██  ████  ████████\n"
-        "  ██          ██      ██  ██      ██\n"
-        "  ██  ██████  ██  ██████  ██████  ██\n"
-        "  ██          ██  ██      ██  ██  ██\n"
-        "  ██████████████  ██████  ██  ██████"
-    )
     return (
-        "📲 *PAGAMENTO VIA PIX — QR CODE GERADO:*\n"
-        f"{qr_ascii}\n"
+        "📲 *PAGAMENTO VIA PIX:*\n"
         f"• *Chave Pix:* `{CHAVE_PIX_LANCHONETE}`\n"
         f"• *Valor exato:* R$ {valor_total:.2f}\n"
-        f"• *Pix Copia e Cola:*\n`{codigo_copia_cola}`\n"
+        f"• *Pix Copia e Cola:*\n`{gerar_payload_pix(id_pedido, valor_total)}`\n"
+        "_Assim que o pagamento cair, a loja confirma e o preparo começa. "
+        "Digite *status* para acompanhar._\n"
     )
 
 
@@ -902,11 +970,13 @@ class RepositorioPostgres:
             entregador VARCHAR(80) NOT NULL,
             veiculo VARCHAR(30) NOT NULL,
             placa VARCHAR(20) NOT NULL,
+            status VARCHAR(30) NOT NULL DEFAULT 'recebido',
             criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
         """
         alter_pedidos = [
             "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS endereco_entrega TEXT DEFAULT '';",
+            "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'recebido';",
         ]
         ddl_idx = "CREATE INDEX IF NOT EXISTS idx_pedidos_cpf_criado ON pedidos (cpf, id DESC);"
 
@@ -1103,9 +1173,9 @@ class RepositorioPostgres:
         INSERT INTO pedidos (
             id_pedido, usuario_id, cpf, itens_json, subtotal, desconto,
             bairro, endereco_entrega, frete, total, forma_pagamento, parcelas,
-            entregador, veiculo, placa, criado_em
+            entregador, veiculo, placa, status, criado_em
         )
-        VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
+        VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP);
         """
         conn = self._conectar()
         try:
@@ -1128,6 +1198,7 @@ class RepositorioPostgres:
                         pedido["entregador"],
                         pedido["veiculo"],
                         pedido["placa"],
+                        pedido.get("status", "recebido"),
                     ),
                 )
             conn.commit()
@@ -1170,13 +1241,14 @@ class RepositorioPostgres:
                         endereco_entrega=reg.get("endereco_entrega", ""),
                         itens=itens_obj,
                         criado_em=reg.get("criado_em"),
+                        status=reg.get("status", "recebido"),
                     )
             return None
 
         sql = """
         SELECT id_pedido, total, bairro, desconto, forma_pagamento, parcelas,
                entregador, veiculo, placa, COALESCE(endereco_entrega, ''), itens_json,
-               TO_CHAR(criado_em, 'DD/MM/YYYY HH24:MI')
+               TO_CHAR(criado_em, 'DD/MM/YYYY HH24:MI'), COALESCE(status, 'recebido')
         FROM pedidos
         WHERE cpf = %s
         ORDER BY id DESC
@@ -1208,7 +1280,34 @@ class RepositorioPostgres:
                     endereco_entrega=row[9],
                     itens=itens_obj,
                     criado_em=row[11],
+                    status=row[12],
                 )
+        finally:
+            conn.close()
+
+    def atualizar_status_pedido(self, id_pedido: str, status: str) -> bool:
+        """Atualiza o status do pedido mais recente com este numero."""
+        if not self.conectado_nuvem:
+            for reg in reversed(self._mem_pedidos):
+                if reg["id_pedido"] == id_pedido:
+                    reg["status"] = status
+                    return True
+            return False
+        conn = self._conectar()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE pedidos SET status = %s WHERE id = "
+                    "(SELECT id FROM pedidos WHERE id_pedido = %s ORDER BY id DESC LIMIT 1);",
+                    (status, id_pedido),
+                )
+                atualizado = cur.rowcount > 0
+            conn.commit()
+            return atualizado
+        except Exception:
+            conn.rollback()
+            logger.exception("Erro ao atualizar status do pedido %s", id_pedido)
+            return False
         finally:
             conn.close()
 
@@ -1403,6 +1502,115 @@ class WhatsAppCloudAPI:
             "template": template,
         })
 
+    def enviar_botoes(self, telefone_destino: str, texto: str,
+                      botoes: list[tuple[str, str]]) -> bool:
+        """Mensagem interativa com ate 3 botoes de resposta (id, titulo)."""
+        destino_limpo = re.sub(r"\D", "", telefone_destino)
+        return self._post_graph_api({
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": destino_limpo,
+            "type": "interactive",
+            "interactive": {
+                "type": "button",
+                "body": {"text": texto[:1024]},
+                "action": {"buttons": [
+                    {"type": "reply", "reply": {"id": bid, "title": titulo[:20]}}
+                    for bid, titulo in botoes[:3]
+                ]},
+            },
+        })
+
+    def enviar_lista(self, telefone_destino: str, texto: str, rotulo_botao: str,
+                     linhas: list[tuple[str, str, str]]) -> bool:
+        """Mensagem interativa de lista (id, titulo, descricao) por linha."""
+        destino_limpo = re.sub(r"\D", "", telefone_destino)
+        return self._post_graph_api({
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": destino_limpo,
+            "type": "interactive",
+            "interactive": {
+                "type": "list",
+                "body": {"text": texto[:1024]},
+                "action": {
+                    "button": rotulo_botao[:20],
+                    "sections": [{
+                        "title": "Opções",
+                        "rows": [
+                            {"id": rid, "title": titulo[:24],
+                             "description": descricao[:72]}
+                            for rid, titulo, descricao in linhas[:10]
+                        ],
+                    }],
+                },
+            },
+        })
+
+    def enviar_imagem_png(self, telefone_destino: str, png_bytes: bytes,
+                          legenda: str = "") -> bool:
+        """Faz upload da imagem e envia pelo media id (QR Code Pix, por ex.)."""
+        if not self.configurado:
+            return False
+        fronteira = "----MadBotMediaBoundary7MA4YWxkTrZu0gW"
+        corpo = (
+            f"--{fronteira}\r\n"
+            'Content-Disposition: form-data; name="messaging_product"\r\n\r\n'
+            "whatsapp\r\n"
+            f"--{fronteira}\r\n"
+            'Content-Disposition: form-data; name="file"; filename="qrcode-pix.png"\r\n'
+            "Content-Type: image/png\r\n\r\n"
+        ).encode("utf-8") + png_bytes + f"\r\n--{fronteira}--\r\n".encode("utf-8")
+        req = urllib.request.Request(
+            f"https://graph.facebook.com/{self.api_version}/{self.phone_number_id}/media",
+            data=corpo,
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": f"multipart/form-data; boundary={fronteira}",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                media_id = json.loads(resp.read().decode("utf-8")).get("id", "")
+        except Exception as erro:
+            logger.error("Falha no upload de imagem WhatsApp: %s", erro)
+            return False
+        if not media_id:
+            return False
+        destino_limpo = re.sub(r"\D", "", telefone_destino)
+        return self._post_graph_api({
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": destino_limpo,
+            "type": "image",
+            "image": {"id": media_id, "caption": legenda[:1024]},
+        })
+
+    def _enviar_extras_pos_resposta(self, bot: "MadBot", wa_id: str,
+                                    texto_recebido: str) -> None:
+        """Apos o texto: QR Pix em imagem e botoes/lista conforme o estado."""
+        sessao = bot.sessoes.get(f"whatsapp:{wa_id}")
+        if not sessao:
+            return
+        if sessao.pix_pendente:
+            id_pedido, valor = sessao.pix_pendente
+            sessao.pix_pendente = None
+            png = gerar_qrcode_pix_png(id_pedido, valor)
+            if png:
+                self.enviar_imagem_png(
+                    wa_id, png,
+                    f"QR Code Pix do pedido {id_pedido} — R$ {valor:.2f}",
+                )
+        interativo = bot.interativo_para_sessao(sessao, texto_recebido)
+        if not interativo:
+            return
+        if interativo["tipo"] == "botoes":
+            self.enviar_botoes(wa_id, interativo["texto"], interativo["botoes"])
+        elif interativo["tipo"] == "lista":
+            self.enviar_lista(wa_id, interativo["texto"],
+                              interativo["rotulo"], interativo["linhas"])
+
     # --- Recebimento do webhook ---
     def processar_webhook_payload(
         self,
@@ -1436,12 +1644,39 @@ class WhatsAppCloudAPI:
                     self.registrar_mensagem_cliente(wa_id)
 
                     tipo = msg.get("type")
-                    if tipo != "text":
+                    if tipo == "interactive":
+                        interativo = msg.get("interactive", {})
+                        resposta = (
+                            interativo.get("button_reply")
+                            or interativo.get("list_reply")
+                            or {}
+                        )
+                        corpo_texto = resposta.get("id", "")
+                        if not corpo_texto:
+                            continue
+                    elif tipo == "location":
+                        loc = msg.get("location", {})
+                        resposta_bot = bot.registrar_localizacao(
+                            usuario_id=f"whatsapp:{wa_id}",
+                            latitude=loc.get("latitude"),
+                            longitude=loc.get("longitude"),
+                            nome=loc.get("name", ""),
+                            endereco=loc.get("address", ""),
+                            telefone_whatsapp=wa_id,
+                        )
+                        enviado = self.enviar_mensagem_texto(wa_id, resposta_bot)
+                        respostas_enviadas.append({
+                            "para": wa_id, "recebido": "[location]",
+                            "resposta": resposta_bot, "enviado_api": str(enviado),
+                        })
+                        continue
+                    elif tipo != "text":
                         if tipo in ("image", "audio", "video", "document",
-                                    "location", "contacts", "sticker"):
+                                    "contacts", "sticker"):
                             aviso = (
-                                "Recebi seu arquivo/localização, mas por enquanto "
-                                "atendo por *texto*. Digite *menu* para ver as opções! 🍔"
+                                "Recebi seu arquivo, mas por enquanto atendo por "
+                                "*texto* (se for o comprovante do Pix, a loja confere "
+                                "e confirma por aqui). Digite *menu* para as opções! 🍔"
                             )
                             enviado = self.enviar_mensagem_texto(wa_id, aviso)
                             respostas_enviadas.append({
@@ -1449,8 +1684,8 @@ class WhatsAppCloudAPI:
                                 "resposta": aviso, "enviado_api": str(enviado),
                             })
                         continue
-
-                    corpo_texto = msg.get("text", {}).get("body", "")
+                    else:
+                        corpo_texto = msg.get("text", {}).get("body", "")
                     if not corpo_texto:
                         continue
 
@@ -1465,13 +1700,16 @@ class WhatsAppCloudAPI:
                         mensagem_original=corpo_texto,
                         telefone_whatsapp=wa_id,
                     )
-                    enviado = self.enviar_mensagem_texto(wa_id, resposta_bot)
+                    enviado = True
+                    if resposta_bot:
+                        enviado = self.enviar_mensagem_texto(wa_id, resposta_bot)
                     respostas_enviadas.append({
                         "para": wa_id,
                         "recebido": corpo_texto,
                         "resposta": resposta_bot,
                         "enviado_api": str(enviado),
                     })
+                    self._enviar_extras_pos_resposta(bot, wa_id, corpo_texto)
 
         return respostas_enviadas
 
@@ -1919,13 +2157,12 @@ class MadBot:
                 if ult.forma_pagamento == "Cartão de Crédito" and ult.parcelas > 1
                 else f"{ult.forma_pagamento} (À vista / 1x)"
             )
+            rotulo_status = STATUS_PEDIDO.get(ult.status, ult.status)
             linhas.extend([
-                f"📦 *Pedido {ult.id_pedido}:* Saiu para entrega! 🛵💨",
+                f"📦 *Pedido {ult.id_pedido}:* {rotulo_status}",
                 f"• Destino: *{ult.endereco_entrega or ult.bairro}*",
                 f"• Total: *R$ {ult.total:.2f}*{promo_info}",
-                f"• Pagamento: *{pag_info}*",
-                f"• Entregador: *{ult.entregador}* ({ult.veiculo} — {ult.placa})",
-                "• Previsão: *30 a 40 min*\n",
+                f"• Pagamento: *{pag_info}*\n",
             ])
         elif sessao.carrinho:
             num_ped = self._garantir_numero_pedido(sessao)
@@ -2133,7 +2370,9 @@ class MadBot:
 
         cpf_formatado = mascarar_cpf(cpf_cliente)
 
+        status_inicial = "aguardando_pagamento" if forma_pag == "Pix" else "recebido"
         payload_pedido = {
+            "status": status_inicial,
             "id_pedido": num_pedido,
             "usuario_id": usuario_id,
             "itens": itens_estruturados,
@@ -2171,7 +2410,10 @@ class MadBot:
             endereco_entrega=endereco_completo,
             itens=itens_snapshot,
             criado_em=datetime.now().strftime("%d/%m/%Y %H:%M"),
+            status=status_inicial,
         )
+        if forma_pag == "Pix" and CHAVE_PIX_LANCHONETE:
+            sessao.pix_pendente = (num_pedido, calculo["total_com_frete"])
         sessao.limpar_carrinho()
         sessao.estado = EstadoConversa.MENU
 
@@ -2196,8 +2438,14 @@ class MadBot:
 
         saudacao_cliente = f" para *{sessao.cadastro.apelido}*" if sessao.cadastro else ""
 
+        titulo_pedido = (
+            f"🧾 *PEDIDO REGISTRADO{saudacao_cliente.upper()} — NÚMERO {num_pedido}*\n"
+            "_Aguardando o pagamento Pix para confirmar e iniciar o preparo._\n\n"
+            if forma_pag == "Pix"
+            else f"✅ *PEDIDO CONFIRMADO{saudacao_cliente.upper()} — NÚMERO {num_pedido}*\n\n"
+        )
         return (
-            f"✅ *PEDIDO CONFIRMADO{saudacao_cliente.upper()} — NÚMERO {num_pedido}*\n\n"
+            f"{titulo_pedido}"
             f"*Itens:*\n{resumo_itens}\n\n"
             f"• Subtotal: R$ {calculo['subtotal']:.2f}\n"
             f"{bloco_promo}"
@@ -2207,7 +2455,7 @@ class MadBot:
             f"• Total final: *R$ {calculo['total_com_frete']:.2f}*\n"
             f"• Pagamento: {detalhe_pagamento}\n"
             f"{bloco_pix}\n"
-            f"🛵 *ENTREGA:* {entrega['entregador']} | {entrega['veiculo']} ({entrega['placa']}) | Previsão: *30 a 40 min*\n\n"
+            f"📦 *Status:* {STATUS_PEDIDO[status_inicial]}\n\n"
             "Digite *status* para acompanhar ou *sair* para encerrar!"
         )
 
@@ -2224,13 +2472,33 @@ class MadBot:
         sessao.protocolo_atendimento = protocolo
         sessao.posicao_fila = posicao
         sessao.estado = EstadoConversa.MENU
+        sessao.nome_cliente_atendimento = nome_cliente
+
+        numero_atendente = numeros_atendentes().get(normalizar_texto(atendente))
+        if numero_atendente and sessao.telefone_whatsapp:
+            sessao.atendimento_humano_ativo = True
+            sessao.atendente_numero = numero_atendente
+            self.whatsapp.enviar_mensagem_texto(
+                numero_atendente,
+                f"🎧 *Novo atendimento {protocolo}*\n"
+                f"Cliente: *{nome_cliente}* (WhatsApp {sessao.telefone_whatsapp})\n"
+                f"Para responder pelo bot: *@{sessao.telefone_whatsapp} sua mensagem*\n"
+                f"Para encerrar: *encerrar @{sessao.telefone_whatsapp}*",
+            )
+            return (
+                "🎧 *ATENDIMENTO ENCAMINHADO!*\n"
+                f"• Cliente: *{nome_cliente}* | Atendente: *{atendente}*\n"
+                f"• Protocolo: *{protocolo}*\n\n"
+                f"Já avisei *{atendente}* no WhatsApp. Suas próximas mensagens "
+                "serão encaminhadas para a equipe por aqui mesmo.\n"
+                "Para voltar ao robô, digite *voltar ao bot*."
+            )
 
         aviso_fila = (
             "Você é o próximo(a)!"
             if posicao == 1
             else f"Há *{posicao - 1} pessoa(s)* na sua frente."
         )
-
         return (
             "🎧 *ATENDIMENTO ENCAMINHADO!*\n"
             f"• Cliente: *{nome_cliente}* | Atendente: *{atendente}*\n"
@@ -2889,6 +3157,142 @@ class MadBot:
             return "❌ Informe um nome válido (apenas letras, mínimo 2 caracteres):"
         return self._encaminhar_atendente(sessao, nome_limpo.title())
 
+    # --- Prioridade 3: status real, equipe, localizacao e interativos ---
+    def atualizar_status_pedido(self, id_pedido: str, novo_status: str) -> bool:
+        """Atualiza o status, persiste e avisa o cliente (texto ou template)."""
+        if novo_status not in STATUS_PEDIDO:
+            return False
+        if not id_pedido.startswith("#"):
+            id_pedido = f"#{id_pedido}"
+        atualizado = self.db.atualizar_status_pedido(id_pedido, novo_status)
+        for usuario_id, sessao in self.sessoes.items():
+            ult = sessao.ultimo_pedido_finalizado
+            if ult and ult.id_pedido == id_pedido:
+                ult.status = novo_status
+                atualizado = True
+                if usuario_id.startswith("whatsapp:"):
+                    wa_id = usuario_id.split(":", 1)[1]
+                    rotulo = STATUS_PEDIDO[novo_status]
+                    if self.whatsapp.dentro_janela_24h(wa_id):
+                        self.whatsapp.enviar_mensagem_texto(
+                            wa_id, f"📦 *Pedido {id_pedido}:* {rotulo}"
+                        )
+                    else:
+                        self.whatsapp.enviar_template(
+                            wa_id, "status_pedido", "pt_BR", [id_pedido, rotulo]
+                        )
+        return atualizado
+
+    def _comando_equipe(self, msg_raw: str, msg: str) -> Optional[str]:
+        """Comandos de quem e da equipe: status do pedido e relay de atendimento."""
+        match_status = re.fullmatch(
+            r"(?:admin\s+)?status\s+#?(\d+)\s+([a-z_]+)", msg
+        )
+        if match_status:
+            novo = _ALIASES_STATUS.get(match_status.group(2))
+            if not novo:
+                return ("Status válido: aguardando, recebido, preparo, saiu, "
+                        "entregue ou cancelado. Ex: *admin status #1001 preparo*")
+            id_pedido = f"#{match_status.group(1)}"
+            if self.atualizar_status_pedido(id_pedido, novo):
+                return f"✅ Pedido {id_pedido} atualizado: {STATUS_PEDIDO[novo]}"
+            return f"❌ Pedido {id_pedido} não encontrado."
+
+        match_encerrar = re.fullmatch(r"encerrar\s+@?(\d{10,15})", msg)
+        if match_encerrar:
+            wa_cliente = match_encerrar.group(1)
+            sessao = self.sessoes.get(f"whatsapp:{wa_cliente}")
+            if sessao and sessao.atendimento_humano_ativo:
+                sessao.atendimento_humano_ativo = False
+                sessao.atendente_numero = None
+                self.whatsapp.enviar_mensagem_texto(
+                    wa_cliente,
+                    "🎧 Atendimento encerrado. Digite *menu* para continuar com o robô! 🍔",
+                )
+                return f"✅ Atendimento com {wa_cliente} encerrado."
+            return "Nenhum atendimento ativo para esse número."
+
+        match_relay = re.match(r"@?(\d{10,15})\s+(.+)$", msg_raw.strip(), flags=re.S)
+        if match_relay:
+            wa_cliente, texto = match_relay.group(1), match_relay.group(2).strip()
+            sessao = self.sessoes.get(f"whatsapp:{wa_cliente}")
+            if sessao and sessao.atendimento_humano_ativo:
+                nome = sessao.atendente_escolhido or "Atendente"
+                self.whatsapp.enviar_mensagem_texto(wa_cliente, f"🎧 *{nome}:* {texto}")
+                return f"✅ Mensagem enviada para {wa_cliente}."
+            return "Nenhum atendimento ativo para esse número (formato: *@numero mensagem*)."
+
+        return None
+
+    def registrar_localizacao(
+        self,
+        usuario_id: str,
+        latitude: Any,
+        longitude: Any,
+        nome: str = "",
+        endereco: str = "",
+        telefone_whatsapp: Optional[str] = None,
+    ) -> str:
+        """Guarda a localizacao enviada pelo cliente e pede o bairro p/ o frete."""
+        sessao = self._obter_sessao(usuario_id)
+        if telefone_whatsapp:
+            sessao.telefone_whatsapp = telefone_whatsapp
+        sessao.localizacao = {
+            "latitude": latitude, "longitude": longitude,
+            "nome": nome, "endereco": endereco,
+        }
+        detalhe = f" ({endereco})" if endereco else ""
+        if sessao.carrinho:
+            sessao.estado = EstadoConversa.AGUARDANDO_BAIRRO_FECHAMENTO
+            return (
+                f"📍 Localização recebida{detalhe}!\n"
+                "Para calcular o frete e fechar o pedido, confirme seu *bairro* "
+                "em Itabuna-BA (ex: Jorge Amado, Centro, São Caetano):"
+            )
+        sessao.estado = EstadoConversa.AGUARDANDO_BAIRRO_CONSULTA
+        return (
+            f"📍 Localização recebida{detalhe}!\n"
+            "Qual é o seu *bairro* em Itabuna-BA para eu calcular o frete? "
+            "(ex: Jorge Amado, Centro, São Caetano)"
+        )
+
+    def interativo_para_sessao(
+        self, sessao: SessaoCliente, texto_recebido: str = ""
+    ) -> Optional[dict[str, Any]]:
+        """Botoes/lista do WhatsApp conforme o estado atual da conversa."""
+        estado = sessao.estado
+        if estado == EstadoConversa.AGUARDANDO_ESCOLHA_PIZZA:
+            return {"tipo": "botoes", "texto": "Qual pizza você quer?",
+                    "botoes": [("1", "Pré-assada R$30"), ("2", "Assada R$49,90")]}
+        if estado == EstadoConversa.AGUARDANDO_ESCOLHA_AGUA:
+            return {"tipo": "botoes", "texto": "Qual água você prefere?",
+                    "botoes": [("1", "Sem gás R$3"), ("2", "Com gás R$4")]}
+        if estado == EstadoConversa.AGUARDANDO_ACAO_POS_CADASTRO:
+            return {"tipo": "botoes", "texto": "O que deseja fazer?",
+                    "botoes": [("1", "Novo pedido"), ("2", "Adicionar"),
+                               ("3", "Pedir de novo")]}
+        if estado == EstadoConversa.AGUARDANDO_CONFIRMACAO_REMOCAO_CADASTRO:
+            return {"tipo": "botoes", "texto": "Confirma a remoção do cadastro?",
+                    "botoes": [("sim", "Sim, remover"), ("nao", "Não")]}
+        if estado == EstadoConversa.AGUARDANDO_FORMA_PAGAMENTO:
+            return {"tipo": "lista", "texto": "Escolha a forma de pagamento:",
+                    "rotulo": "Formas de pagamento",
+                    "linhas": [
+                        ("1", "Pix", "À vista, QR Code na hora"),
+                        ("2", "Cartão de Débito", "À vista"),
+                        ("3", "Cartão de Crédito", "Até 3x sem juros"),
+                        ("4", "Ticket Alimentação", "À vista"),
+                        ("5", "VR Alimentação", "À vista"),
+                        ("6", "Alelo", "À vista"),
+                    ]}
+        if estado == EstadoConversa.MENU and normalizar_texto(texto_recebido) in (
+            "menu", "oi", "ola", "inicio", "cardapio", "voltar",
+        ):
+            return {"tipo": "botoes", "texto": "Como posso ajudar?",
+                    "botoes": [("1", "🍔 Comidas"), ("2", "🥤 Bebidas"),
+                               ("3", "🎧 Atendente")]}
+        return None
+
     # --- Roteador Principal ---
     def processar_mensagem(
         self,
@@ -2898,8 +3302,36 @@ class MadBot:
     ) -> str:
         """Ponto de entrada único para processamento de mensagens (Terminal ou WhatsApp API)."""
         sessao = self._obter_sessao(usuario_id)
+        if telefone_whatsapp:
+            sessao.telefone_whatsapp = telefone_whatsapp
         msg_raw = mensagem_original.strip()
         msg = normalizar_texto(msg_raw)
+
+        # Comandos da equipe (admin/atendentes) pelo WhatsApp
+        if telefone_whatsapp and re.sub(r"\D", "", telefone_whatsapp) in numeros_equipe():
+            resposta_equipe = self._comando_equipe(msg_raw, msg)
+            if resposta_equipe is not None:
+                return resposta_equipe
+
+        # Atendimento humano ativo: encaminha as mensagens do cliente
+        if sessao.atendimento_humano_ativo and sessao.atendente_numero:
+            if msg in ("voltar ao bot", "voltar", "menu", "cancelar"):
+                sessao.atendimento_humano_ativo = False
+                numero_atendente = sessao.atendente_numero
+                sessao.atendente_numero = None
+                self.whatsapp.enviar_mensagem_texto(
+                    numero_atendente,
+                    f"🎧 Cliente {sessao.telefone_whatsapp} voltou para o robô "
+                    f"({sessao.protocolo_atendimento}).",
+                )
+                sessao.estado = EstadoConversa.MENU
+                return self.texto_menu_completo(sessao)
+            nome = sessao.nome_cliente_atendimento or "Cliente"
+            self.whatsapp.enviar_mensagem_texto(
+                sessao.atendente_numero,
+                f"💬 *{nome}* ({sessao.telefone_whatsapp}): {msg_raw}",
+            )
+            return ""
 
         # 1. Interceptadores Globais
         if msg in ("sair", "tchau", "exit"):

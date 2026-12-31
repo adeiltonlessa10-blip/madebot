@@ -1,4 +1,6 @@
 # MadeBot
-# O bot usa apenas a biblioteca padrao do Python 3, exceto o driver
-# PostgreSQL opcional abaixo (sem ele, o bot opera com fallback em memoria).
+# O bot usa a biblioteca padrao do Python 3, mais:
+# - psycopg: driver PostgreSQL opcional (sem ele, fallback em memoria)
+# - qrcode[pil]: imagem PNG real do QR Code Pix enviada pelo WhatsApp
 psycopg[binary]>=3.2,<4
+qrcode[pil]>=7.4,<9
