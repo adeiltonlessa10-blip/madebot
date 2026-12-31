@@ -26,6 +26,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from madebot.dinheiro import arredondar, como_float, para_decimal
+from madebot.pix import crc16_ccitt  # noqa: F401  (reexportado)
+from madebot.pix import gerar_payload_pix as _gerar_payload_pix_modulo
+from madebot.pix import gerar_qrcode_pix_png as _gerar_qrcode_pix_png_modulo
+from madebot.status import ALIASES_STATUS as _ALIASES_STATUS
+from madebot.status import STATUS_PEDIDO
+
 # Configuração de log estruturado para observabilidade em produção
 logging.basicConfig(
     level=logging.WARNING,
@@ -388,32 +395,9 @@ ATENDENTES: dict[str, str] = {
     "camila": "Camila",
 }
 
-# Status reais do pedido (prioridade 3). A equipe avanca o status pelo
-# WhatsApp: "admin status #1001 em_preparo" (numeros em ADMIN_WHATSAPP_NUMBERS
-# ou ATENDENTES_WHATSAPP).
-STATUS_PEDIDO: dict[str, str] = {
-    "aguardando_pagamento": "Aguardando pagamento ⏳",
-    "recebido": "Recebido ✅",
-    "em_preparo": "Em preparo 👨‍🍳",
-    "saiu_para_entrega": "Saiu para entrega 🛵",
-    "entregue": "Entregue 🎉",
-    "cancelado": "Cancelado ❌",
-}
-_ALIASES_STATUS: dict[str, str] = {
-    "aguardando": "aguardando_pagamento",
-    "pagamento": "aguardando_pagamento",
-    "recebido": "recebido",
-    "confirmado": "recebido",
-    "preparo": "em_preparo",
-    "em_preparo": "em_preparo",
-    "preparando": "em_preparo",
-    "saiu": "saiu_para_entrega",
-    "entrega": "saiu_para_entrega",
-    "saiu_para_entrega": "saiu_para_entrega",
-    "entregue": "entregue",
-    "cancelado": "cancelado",
-    "cancelar": "cancelado",
-}
+# Status reais do pedido: ver madebot/status.py (STATUS_PEDIDO importado).
+# A equipe avanca o status pelo WhatsApp: "admin status #1001 em_preparo"
+# (numeros em ADMIN_WHATSAPP_NUMBERS ou ATENDENTES_WHATSAPP).
 
 
 def numeros_atendentes() -> dict[str, str]:
@@ -690,52 +674,14 @@ def calcular_max_parcelas_credito(valor_total: float) -> int:
     return 1
 
 
-def crc16_ccitt(dados: str) -> str:
-    """CRC16-CCITT (0xFFFF) exigido no payload Pix EMVCo."""
-    crc = 0xFFFF
-    for byte in dados.encode("utf-8"):
-        crc ^= byte << 8
-        for _ in range(8):
-            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
-    return f"{crc:04X}"
-
-
 def gerar_payload_pix(id_pedido: str, valor_total: float) -> str:
-    """Payload Pix Copia e Cola (EMVCo) com CRC16 valido."""
-    txid = re.sub(r"[^A-Za-z0-9]", "", id_pedido)[:25] or "PEDIDO"
-    valor_fmt = f"{valor_total:.2f}"
-    nome_loja = "LANCHONETE MADBOT"
-    cidade_loja = "ITABUNA"
-    merchant_account = f"0014BR.GOV.BCB.PIX01{len(CHAVE_PIX_LANCHONETE):02d}{CHAVE_PIX_LANCHONETE}"
-    campo_txid = f"05{len(txid):02d}{txid}"
-    sem_crc = (
-        "000201"
-        f"26{len(merchant_account):02d}{merchant_account}"
-        "52040000"
-        "5303986"
-        f"54{len(valor_fmt):02d}{valor_fmt}"
-        "5802BR"
-        f"59{len(nome_loja):02d}{nome_loja}"
-        f"60{len(cidade_loja):02d}{cidade_loja}"
-        f"62{len(campo_txid):02d}{campo_txid}"
-        "6304"
-    )
-    return sem_crc + crc16_ccitt(sem_crc)
+    """Payload Pix Copia e Cola (EMVCo) com CRC16 valido (madebot/pix.py)."""
+    return _gerar_payload_pix_modulo(CHAVE_PIX_LANCHONETE, id_pedido, valor_total)
 
 
 def gerar_qrcode_pix_png(id_pedido: str, valor_total: float) -> Optional[bytes]:
-    """Imagem PNG real do QR Code Pix (requer o pacote qrcode[pil])."""
-    if not CHAVE_PIX_LANCHONETE:
-        return None
-    try:
-        import qrcode  # type: ignore
-    except ImportError:
-        logger.warning("Pacote qrcode nao instalado; QR Pix em imagem indisponivel")
-        return None
-    imagem = qrcode.make(gerar_payload_pix(id_pedido, valor_total))
-    buffer = io.BytesIO()
-    imagem.save(buffer, format="PNG")
-    return buffer.getvalue()
+    """Imagem PNG real do QR Code Pix (madebot/pix.py)."""
+    return _gerar_qrcode_pix_png_modulo(CHAVE_PIX_LANCHONETE, id_pedido, valor_total)
 
 
 def gerar_bloco_qrcode_pix(id_pedido: str, valor_total: float) -> str:
@@ -892,6 +838,8 @@ class RepositorioPostgres:
         # Armazenamento espelho em memória (fallback automático)
         self._mem_clientes: dict[str, ClienteCadastro] = {}
         self._mem_pedidos: list[dict[str, Any]] = []
+        self._mem_sessoes: dict[str, dict[str, Any]] = {}
+        self._mem_estado: dict[str, Any] = {}
 
         self._detectar_driver()
         if self.database_url and self._driver_mod:
@@ -979,6 +927,20 @@ class RepositorioPostgres:
             "ALTER TABLE pedidos ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'recebido';",
         ]
         ddl_idx = "CREATE INDEX IF NOT EXISTS idx_pedidos_cpf_criado ON pedidos (cpf, id DESC);"
+        ddl_sessoes = """
+        CREATE TABLE IF NOT EXISTS sessoes (
+            usuario_id VARCHAR(80) PRIMARY KEY,
+            dados JSONB NOT NULL,
+            atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
+        ddl_estado = """
+        CREATE TABLE IF NOT EXISTS estado_bot (
+            chave VARCHAR(80) PRIMARY KEY,
+            valor JSONB NOT NULL,
+            atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        """
 
         conn = self._conectar()
         try:
@@ -990,10 +952,111 @@ class RepositorioPostgres:
                 for stmt in alter_pedidos:
                     cur.execute(stmt)
                 cur.execute(ddl_idx)
+                cur.execute(ddl_sessoes)
+                cur.execute(ddl_estado)
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+        finally:
+            conn.close()
+
+    # --- Sessoes e estado generico (sobrevivem a reinicio com PostgreSQL) ---
+    def salvar_sessao(self, usuario_id: str, dados: dict[str, Any]) -> None:
+        if not self.conectado_nuvem:
+            self._mem_sessoes[usuario_id] = dados
+            return
+        conn = self._conectar()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO sessoes (usuario_id, dados, atualizado_em) "
+                    "VALUES (%s, %s::jsonb, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT (usuario_id) DO UPDATE SET "
+                    "dados = EXCLUDED.dados, atualizado_em = CURRENT_TIMESTAMP;",
+                    (usuario_id, json.dumps(dados, ensure_ascii=False)),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            logger.exception("Erro ao salvar sessao %s", usuario_id)
+        finally:
+            conn.close()
+
+    def carregar_sessao(self, usuario_id: str) -> Optional[dict[str, Any]]:
+        if not self.conectado_nuvem:
+            return self._mem_sessoes.get(usuario_id)
+        conn = self._conectar()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT dados FROM sessoes WHERE usuario_id = %s;",
+                            (usuario_id,))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return row[0] if isinstance(row[0], dict) else json.loads(row[0])
+        finally:
+            conn.close()
+
+    def salvar_estado(self, chave: str, valor: Any) -> None:
+        if not self.conectado_nuvem:
+            self._mem_estado[chave] = valor
+            return
+        conn = self._conectar()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO estado_bot (chave, valor, atualizado_em) "
+                    "VALUES (%s, %s::jsonb, CURRENT_TIMESTAMP) "
+                    "ON CONFLICT (chave) DO UPDATE SET "
+                    "valor = EXCLUDED.valor, atualizado_em = CURRENT_TIMESTAMP;",
+                    (chave, json.dumps(valor, ensure_ascii=False)),
+                )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            logger.exception("Erro ao salvar estado %s", chave)
+        finally:
+            conn.close()
+
+    def carregar_estado(self, chave: str) -> Any:
+        if not self.conectado_nuvem:
+            return self._mem_estado.get(chave)
+        conn = self._conectar()
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT valor FROM estado_bot WHERE chave = %s;", (chave,))
+                row = cur.fetchone()
+                if not row:
+                    return None
+                return row[0] if isinstance(row[0], (dict, list)) else json.loads(row[0])
+        finally:
+            conn.close()
+
+    def listar_pedidos_recentes(self, limite: int = 20) -> list[dict[str, Any]]:
+        """Pedidos recentes para o painel administrativo (sem CPF completo)."""
+        if not self.conectado_nuvem:
+            recentes = list(reversed(self._mem_pedidos[-limite:]))
+            return [{
+                "id_pedido": r["id_pedido"], "status": r.get("status", "recebido"),
+                "total": float(r["total"]), "bairro": r["bairro"],
+                "forma_pagamento": r["forma_pagamento"],
+                "criado_em": r.get("criado_em"),
+            } for r in recentes]
+        conn = self._conectar()
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT id_pedido, COALESCE(status, 'recebido'), total, bairro, "
+                    "forma_pagamento, TO_CHAR(criado_em, 'DD/MM/YYYY HH24:MI') "
+                    "FROM pedidos ORDER BY id DESC LIMIT %s;",
+                    (limite,),
+                )
+                return [{
+                    "id_pedido": row[0], "status": row[1],
+                    "total": float(row[2]), "bairro": row[3],
+                    "forma_pagamento": row[4], "criado_em": row[5],
+                } for row in cur.fetchall()]
         finally:
             conn.close()
 
@@ -1365,14 +1428,15 @@ class WhatsAppCloudAPI:
       - janela de atendimento de 24h e opt-in acompanhados por número;
       - envio de template aprovado para mensagens fora da janela de 24h.
 
-    Limitação conhecida: idempotência, janela e opt-in ficam em memória do
-    processo (prioridade 4 move isso para PostgreSQL/Redis).
+    Idempotência, janela e opt-in são persistidos via repositório
+    (PostgreSQL quando configurado; memória como fallback).
     """
 
     JANELA_ATENDIMENTO_SEGUNDOS = 24 * 60 * 60
     _MAX_IDS_PROCESSADOS = 10000
 
-    def __init__(self) -> None:
+    def __init__(self, repositorio: Optional[RepositorioPostgres] = None) -> None:
+        self.repositorio = repositorio
         self.token = os.getenv("WHATSAPP_TOKEN", "").strip()
         self.phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip()
         self.verify_token = os.getenv("WHATSAPP_VERIFY_TOKEN", "").strip()
@@ -1382,6 +1446,34 @@ class WhatsAppCloudAPI:
         self._ultima_mensagem_cliente: dict[str, float] = {}
         self._opt_in: dict[str, bool] = {}
         self._lock = threading.Lock()
+        self._carregar_estado_persistido()
+
+    def _carregar_estado_persistido(self) -> None:
+        if not self.repositorio:
+            return
+        try:
+            estado = self.repositorio.carregar_estado("whatsapp") or {}
+            self._ids_processados = {
+                k: float(v) for k, v in estado.get("ids", {}).items()
+            }
+            self._ultima_mensagem_cliente = {
+                k: float(v) for k, v in estado.get("janela", {}).items()
+            }
+            self._opt_in = {k: bool(v) for k, v in estado.get("opt_in", {}).items()}
+        except Exception:
+            logger.exception("Erro ao carregar estado persistido do WhatsApp")
+
+    def _persistir_estado(self) -> None:
+        if not self.repositorio:
+            return
+        try:
+            self.repositorio.salvar_estado("whatsapp", {
+                "ids": self._ids_processados,
+                "janela": self._ultima_mensagem_cliente,
+                "opt_in": self._opt_in,
+            })
+        except Exception:
+            logger.exception("Erro ao persistir estado do WhatsApp")
 
     @property
     def configurado(self) -> bool:
@@ -1412,12 +1504,14 @@ class WhatsAppCloudAPI:
                 self._ids_processados = {
                     k: v for k, v in self._ids_processados.items() if v >= limite
                 }
-            return False
+        self._persistir_estado()
+        return False
 
     def registrar_mensagem_cliente(self, wa_id: str) -> None:
         """Abre/renova a janela de atendimento de 24h deste cliente."""
         with self._lock:
             self._ultima_mensagem_cliente[wa_id] = time.time()
+        self._persistir_estado()
 
     def dentro_janela_24h(self, wa_id: str) -> bool:
         ultima = self._ultima_mensagem_cliente.get(wa_id)
@@ -1426,6 +1520,7 @@ class WhatsAppCloudAPI:
     def registrar_opt_in(self, wa_id: str, aceitou: bool) -> None:
         with self._lock:
             self._opt_in[wa_id] = aceitou
+        self._persistir_estado()
 
     def tem_opt_in(self, wa_id: str) -> bool:
         return self._opt_in.get(wa_id, False)
@@ -1717,6 +1812,101 @@ class WhatsAppCloudAPI:
 # ==============================================================================
 # CAMADA 5: MOTOR CONVERSACIONAL MADBOT (MÁQUINA DE ESTADOS)
 # ==============================================================================
+def sessao_para_dict(sessao: SessaoCliente) -> dict[str, Any]:
+    """Serializa a sessao para persistencia (PostgreSQL/JSON)."""
+    def itens(lista):
+        return [{"chave": i.chave, "qtd": i.qtd, "obs": i.obs} for i in lista]
+
+    cadastro = None
+    if sessao.cadastro:
+        c = sessao.cadastro
+        cadastro = {
+            "cpf": c.cpf, "apelido": c.apelido,
+            "data_nascimento": c.data_nascimento, "cep": c.cep,
+            "logradouro": c.logradouro, "bairro": c.bairro,
+            "numero_casa": c.numero_casa, "anotacao_entrega": c.anotacao_entrega,
+            "telefone_whatsapp": c.telefone_whatsapp,
+        }
+    ultimo = None
+    if sessao.ultimo_pedido_finalizado:
+        u = sessao.ultimo_pedido_finalizado
+        ultimo = {
+            "id_pedido": u.id_pedido, "total": u.total, "bairro": u.bairro,
+            "promo_aplicada": u.promo_aplicada,
+            "forma_pagamento": u.forma_pagamento, "parcelas": u.parcelas,
+            "entregador": u.entregador, "veiculo": u.veiculo, "placa": u.placa,
+            "endereco_entrega": u.endereco_entrega, "itens": itens(u.itens),
+            "criado_em": u.criado_em, "status": u.status,
+        }
+    return {
+        "estado": sessao.estado.value,
+        "numero_pedido": sessao.numero_pedido,
+        "ultimo_pedido_finalizado": ultimo,
+        "cadastro": cadastro,
+        "carrinho": itens(sessao.carrinho),
+        "fila_pendencias": itens(sessao.fila_pendencias),
+        "itens_pendentes_18": itens(sessao.itens_pendentes_18),
+        "bairro": sessao.bairro,
+        "endereco_entrega": sessao.endereco_entrega,
+        "frete_base": sessao.frete_base,
+        "cpf": sessao.cpf,
+        "maior_18_validado": sessao.maior_18_validado,
+        "forma_pagamento": sessao.forma_pagamento,
+        "parcelas": sessao.parcelas,
+        "atendente_escolhido": sessao.atendente_escolhido,
+        "protocolo_atendimento": sessao.protocolo_atendimento,
+        "posicao_fila": sessao.posicao_fila,
+        "telefone_whatsapp": sessao.telefone_whatsapp,
+        "atendimento_humano_ativo": sessao.atendimento_humano_ativo,
+        "atendente_numero": sessao.atendente_numero,
+        "nome_cliente_atendimento": sessao.nome_cliente_atendimento,
+        "localizacao": sessao.localizacao,
+    }
+
+
+def dict_para_sessao(dados: dict[str, Any]) -> SessaoCliente:
+    """Reconstrói a sessao persistida (tolera campos ausentes)."""
+    def itens_carrinho(lista):
+        return [ItemCarrinho(chave=i["chave"], qtd=int(i["qtd"]), obs=i.get("obs", ""))
+                for i in (lista or []) if i.get("chave") in CARDAPIO]
+
+    def itens_extraidos(lista):
+        return [ItemExtraido(chave=i["chave"], qtd=int(i["qtd"]), obs=i.get("obs", ""))
+                for i in (lista or [])]
+
+    sessao = SessaoCliente()
+    try:
+        sessao.estado = EstadoConversa(dados.get("estado", "MENU"))
+    except ValueError:
+        sessao.estado = EstadoConversa.MENU
+    sessao.numero_pedido = dados.get("numero_pedido")
+    if dados.get("cadastro"):
+        sessao.cadastro = ClienteCadastro(**dados["cadastro"])
+    if dados.get("ultimo_pedido_finalizado"):
+        u = dict(dados["ultimo_pedido_finalizado"])
+        u["itens"] = itens_carrinho(u.get("itens"))
+        sessao.ultimo_pedido_finalizado = PedidoFinalizado(**u)
+    sessao.carrinho = itens_carrinho(dados.get("carrinho"))
+    sessao.fila_pendencias = itens_extraidos(dados.get("fila_pendencias"))
+    sessao.itens_pendentes_18 = itens_extraidos(dados.get("itens_pendentes_18"))
+    sessao.bairro = dados.get("bairro")
+    sessao.endereco_entrega = dados.get("endereco_entrega")
+    sessao.frete_base = float(dados.get("frete_base") or 0.0)
+    sessao.cpf = dados.get("cpf")
+    sessao.maior_18_validado = bool(dados.get("maior_18_validado"))
+    sessao.forma_pagamento = dados.get("forma_pagamento")
+    sessao.parcelas = int(dados.get("parcelas") or 1)
+    sessao.atendente_escolhido = dados.get("atendente_escolhido")
+    sessao.protocolo_atendimento = dados.get("protocolo_atendimento")
+    sessao.posicao_fila = dados.get("posicao_fila")
+    sessao.telefone_whatsapp = dados.get("telefone_whatsapp")
+    sessao.atendimento_humano_ativo = bool(dados.get("atendimento_humano_ativo"))
+    sessao.atendente_numero = dados.get("atendente_numero")
+    sessao.nome_cliente_atendimento = dados.get("nome_cliente_atendimento")
+    sessao.localizacao = dados.get("localizacao")
+    return sessao
+
+
 class MadBot:
     """
     Orquestrador de atendimento e vendas da Lanchonete Virtual MadBot.
@@ -1728,11 +1918,19 @@ class MadBot:
         whatsapp_api: Optional[WhatsAppCloudAPI] = None,
     ) -> None:
         self.db = repositorio or RepositorioPostgres()
-        self.whatsapp = whatsapp_api or WhatsAppCloudAPI()
+        self.whatsapp = whatsapp_api or WhatsAppCloudAPI(repositorio=self.db)
+        if self.whatsapp.repositorio is None:
+            self.whatsapp.repositorio = self.db
+            self.whatsapp._carregar_estado_persistido()
         self.sessoes: dict[str, SessaoCliente] = {}
-        self.contador_pedidos: int = 1000
-        self.contador_atendimentos: int = 0
-        self.contador_despachos: int = 0
+        contadores = {}
+        try:
+            contadores = self.db.carregar_estado("contadores") or {}
+        except Exception:
+            logger.exception("Erro ao carregar contadores persistidos")
+        self.contador_pedidos: int = int(contadores.get("pedidos", 1000))
+        self.contador_atendimentos: int = int(contadores.get("atendimentos", 0))
+        self.contador_despachos: int = int(contadores.get("despachos", 0))
         self.filas_atendentes: dict[str, list[dict[str, str]]] = {
             "Marcos": [],
             "Priscila": [],
@@ -1742,11 +1940,37 @@ class MadBot:
     # --- Gestão de Sessão e Identificadores ---
     def _obter_sessao(self, usuario_id: str) -> SessaoCliente:
         if usuario_id not in self.sessoes:
-            self.sessoes[usuario_id] = SessaoCliente()
+            dados = None
+            try:
+                dados = self.db.carregar_sessao(usuario_id)
+            except Exception:
+                logger.exception("Erro ao carregar sessao %s", usuario_id)
+            self.sessoes[usuario_id] = (
+                dict_para_sessao(dados) if dados else SessaoCliente()
+            )
         return self.sessoes[usuario_id]
+
+    def _salvar_sessao(self, usuario_id: str) -> None:
+        sessao = self.sessoes.get(usuario_id)
+        if sessao:
+            try:
+                self.db.salvar_sessao(usuario_id, sessao_para_dict(sessao))
+            except Exception:
+                logger.exception("Erro ao salvar sessao %s", usuario_id)
+
+    def _salvar_contadores(self) -> None:
+        try:
+            self.db.salvar_estado("contadores", {
+                "pedidos": self.contador_pedidos,
+                "atendimentos": self.contador_atendimentos,
+                "despachos": self.contador_despachos,
+            })
+        except Exception:
+            logger.exception("Erro ao salvar contadores")
 
     def _gerar_numero_pedido(self) -> str:
         self.contador_pedidos += 1
+        self._salvar_contadores()
         return f"#{self.contador_pedidos}"
 
     def _garantir_numero_pedido(self, sessao: SessaoCliente) -> str:
@@ -1828,18 +2052,25 @@ class MadBot:
                 "falta_promo": VALOR_MINIMO_PROMO,
             }
 
-        subtotal = 0.0
-        for item in sessao.carrinho:
-            produto = CARDAPIO.get(item.chave)
-            if produto:
-                subtotal += produto.preco * item.qtd
-        subtotal = round(subtotal, 2)
-
-        promo_ativa = subtotal >= VALOR_MINIMO_PROMO
-        desconto = round(subtotal * PERCENTUAL_DESCONTO_PROMO, 2) if promo_ativa else 0.0
-        frete_cobrado = 0.0 if promo_ativa else sessao.frete_base
-        total_com_frete = round(subtotal - desconto + frete_cobrado, 2)
-        falta_promo = max(0.0, round(VALOR_MINIMO_PROMO - subtotal, 2))
+        subtotal_dec = sum(
+            (para_decimal(CARDAPIO[item.chave].preco) * item.qtd
+             for item in sessao.carrinho if item.chave in CARDAPIO),
+            para_decimal(0),
+        )
+        subtotal_dec = arredondar(subtotal_dec)
+        promo_ativa = subtotal_dec >= para_decimal(VALOR_MINIMO_PROMO)
+        desconto_dec = (
+            arredondar(subtotal_dec * para_decimal(PERCENTUAL_DESCONTO_PROMO))
+            if promo_ativa else para_decimal(0)
+        )
+        frete_dec = para_decimal(0) if promo_ativa else arredondar(sessao.frete_base)
+        subtotal = como_float(subtotal_dec)
+        desconto = como_float(desconto_dec)
+        frete_cobrado = como_float(frete_dec)
+        total_com_frete = como_float(subtotal_dec - desconto_dec + frete_dec)
+        falta_promo = como_float(
+            max(para_decimal(0), para_decimal(VALOR_MINIMO_PROMO) - subtotal_dec)
+        )
 
         return {
             "subtotal": subtotal,
@@ -2462,6 +2693,7 @@ class MadBot:
     def _encaminhar_atendente(self, sessao: SessaoCliente, nome_cliente: str) -> str:
         atendente = sessao.atendente_escolhido or "Marcos"
         self.contador_atendimentos += 1
+        self._salvar_contadores()
         protocolo = f"ATD-{self.contador_atendimentos:03d}"
 
         self.filas_atendentes[atendente].append({
@@ -3250,6 +3482,7 @@ class MadBot:
                 "em Itabuna-BA (ex: Jorge Amado, Centro, São Caetano):"
             )
         sessao.estado = EstadoConversa.AGUARDANDO_BAIRRO_CONSULTA
+        self._salvar_sessao(usuario_id)
         return (
             f"📍 Localização recebida{detalhe}!\n"
             "Qual é o seu *bairro* em Itabuna-BA para eu calcular o frete? "
@@ -3300,7 +3533,20 @@ class MadBot:
         mensagem_original: str,
         telefone_whatsapp: Optional[str] = None,
     ) -> str:
-        """Ponto de entrada único para processamento de mensagens (Terminal ou WhatsApp API)."""
+        """Ponto de entrada único; persiste a sessao ao final de cada mensagem."""
+        try:
+            return self._processar_mensagem_interno(
+                usuario_id, mensagem_original, telefone_whatsapp
+            )
+        finally:
+            self._salvar_sessao(usuario_id)
+
+    def _processar_mensagem_interno(
+        self,
+        usuario_id: str,
+        mensagem_original: str,
+        telefone_whatsapp: Optional[str] = None,
+    ) -> str:
         sessao = self._obter_sessao(usuario_id)
         if telefone_whatsapp:
             sessao.telefone_whatsapp = telefone_whatsapp
@@ -3600,8 +3846,42 @@ def iniciar_servidor_whatsapp(porta: int = 8000) -> None:
             if corpo:
                 self.wfile.write(corpo)
 
+        def _admin_autorizado(self) -> bool:
+            token_admin = os.getenv("ADMIN_PANEL_TOKEN", "").strip()
+            if not token_admin:
+                return False
+            enviado = self.headers.get("Authorization", "")
+            return hmac.compare_digest(enviado, f"Bearer {token_admin}")
+
         def do_GET(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/admin":
+                pagina = (
+                    "<!doctype html><meta charset='utf-8'>"
+                    "<title>MadeBot — Painel</title>"
+                    "<h1>MadeBot — Pedidos recentes</h1>"
+                    "<p>Informe o token do painel para carregar os pedidos.</p>"
+                    "<input id='t' type='password' placeholder='ADMIN_PANEL_TOKEN'>"
+                    "<button onclick='carregar()'>Carregar</button>"
+                    "<pre id='r'></pre>"
+                    "<script>async function carregar(){"
+                    "const resp=await fetch('/admin/pedidos',{headers:"
+                    "{Authorization:'Bearer '+document.getElementById('t').value}});"
+                    "document.getElementById('r').textContent="
+                    "JSON.stringify(await resp.json(),null,2);}</script>"
+                )
+                self._responder(200, pagina.encode("utf-8"),
+                                "text/html; charset=utf-8")
+                return
+            if parsed.path == "/admin/pedidos":
+                if not self._admin_autorizado():
+                    self._responder(401, json.dumps(
+                        {"erro": "nao autorizado"}).encode("utf-8"))
+                    return
+                pedidos = bot.db.listar_pedidos_recentes(50)
+                self._responder(200, json.dumps(
+                    {"pedidos": pedidos}, ensure_ascii=False).encode("utf-8"))
+                return
             if parsed.path == "/health":
                 self._responder(200, json.dumps({"status": "ok"}).encode("utf-8"))
                 return
@@ -3622,6 +3902,28 @@ def iniciar_servidor_whatsapp(porta: int = 8000) -> None:
 
         def do_POST(self) -> None:
             parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/admin/pedidos/status":
+                if not self._admin_autorizado():
+                    self._responder(401, json.dumps(
+                        {"erro": "nao autorizado"}).encode("utf-8"))
+                    return
+                try:
+                    tamanho = int(self.headers.get("Content-Length", ""))
+                    dados = json.loads(self.rfile.read(tamanho).decode("utf-8"))
+                    id_pedido = str(dados["id_pedido"])
+                    novo_status = _ALIASES_STATUS.get(
+                        normalizar_texto(str(dados["status"])),
+                        str(dados["status"]),
+                    )
+                except Exception:
+                    self._responder(400, json.dumps(
+                        {"erro": "json invalido"}).encode("utf-8"))
+                    return
+                ok = bot.atualizar_status_pedido(id_pedido, novo_status)
+                self._responder(200 if ok else 404, json.dumps(
+                    {"ok": ok, "id_pedido": id_pedido, "status": novo_status}
+                ).encode("utf-8"))
+                return
             if parsed.path != "/webhook":
                 self._responder(404)
                 return
